@@ -210,6 +210,30 @@ void HazkeyState::keyEvent(KeyEvent& event) {
     secureInputDiscarded_ = false;
     FCITX_DEBUG() << "HazkeyState keyEvent";
 
+    // [無変換]は常にDirect Inputへ、専用の[ひらがな]キーは常に日本語入力へ切り替える
+    // (fcitx5-mozcの既定キー配置と同じ)。現在のモードに関わらず最優先で判定する。
+    if (!event.isRelease()) {
+        const auto keysym = event.key().sym();
+        if (keysym == FcitxKey_Muhenkan) {
+            enterDirectInputMode();
+            setAuxDownText(std::nullopt);
+            ic_->updateUserInterface(UserInterfaceComponent::StatusArea);
+            return event.filterAndAccept();
+        }
+        if (keysym == FcitxKey_Hiragana_Katakana ||
+            keysym == FcitxKey_Hiragana) {
+            exitDirectInputMode();
+            setAuxDownText(std::nullopt);
+            ic_->updateUserInterface(UserInterfaceComponent::StatusArea);
+            return event.filterAndAccept();
+        }
+    }
+
+    if (isDirectInputMode_) {
+        // Direct Input中はHazkeyが他のキーへ一切関与せず、そのままアプリケーションへ渡す
+        return event.filter();
+    }
+
     // 確定取消に使ったキーは解放まで押下・リピートを消費し、アプリケーションへ素通ししない
     if (undoKeyConsumed_) {
         const uint32_t code =
@@ -825,7 +849,7 @@ void HazkeyState::loadServerProfile() {
     // カナ種切替キーは、フィールドが無い場合 (旧サーバ) に既定値を使い、空文字列の場合は無効にする
     kanaCycleHotkey_ = profile.has_kana_cycle_hotkey()
                            ? Key(profile.kana_cycle_hotkey())
-                           : Key("Muhenkan");
+                           : Key("Zenkaku_Hankaku");
     // 確定取消キーも同様に、欠落時は既定値を使い、空文字列の場合は無効にする
     undoCommitHotkey_ = profile.has_undo_commit_hotkey()
                             ? Key(profile.undo_commit_hotkey())
@@ -1612,6 +1636,46 @@ bool HazkeyState::discardForSecureInput() {
     reset();
     discardSurroundingCarry();
     return true;
+}
+
+/** @brief Direct Inputへ切り替える */
+void HazkeyState::enterDirectInputMode() {
+    if (isDirectInputMode_) {
+        return;
+    }
+    commitPreedit();
+    reset();
+    isDirectInputMode_ = true;
+    showModeChangeTip();
+}
+
+/** @brief 日本語入力 (ひらがな) へ切り替える */
+void HazkeyState::exitDirectInputMode() {
+    if (!isDirectInputMode_) {
+        return;
+    }
+    isDirectInputMode_ = false;
+    reset();
+    showModeChangeTip();
+}
+
+/** @brief モード切替直後に、入力カーソル付近へ一時的に状態を表示する */
+void HazkeyState::showModeChangeTip() {
+    Text tip;
+    tip.append(std::string(isDirectInputMode_ ? _("Direct Input")
+                                              : _("Japanese Input")));
+    ic_->inputPanel().setAuxUp(tip);
+    ic_->updatePreedit();
+    ic_->updateUserInterface(UserInterfaceComponent::InputPanel);
+
+    modeTipTimer_ = engine_->instance()->eventLoop().addTimeEvent(
+        CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + 400000, 0,
+        [this](EventSourceTime*, uint64_t) {
+            ic_->inputPanel().setAuxUp(Text());
+            ic_->updatePreedit();
+            ic_->updateUserInterface(UserInterfaceComponent::InputPanel);
+            return true;
+        });
 }
 
 }  // namespace fcitx

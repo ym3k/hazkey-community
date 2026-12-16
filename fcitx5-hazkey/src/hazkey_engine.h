@@ -3,6 +3,7 @@
 
 #include <fcitx-config/iniparser.h>
 #include <fcitx-utils/handlertable.h>
+#include <fcitx/action.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/inputmethodengine.h>
@@ -14,6 +15,23 @@
 #include "hazkey_state.h"
 
 namespace fcitx {
+
+class HazkeyEngine;
+
+/// 現在のDirect Input/日本語入力のサブモードを示すステータスエリアのアイコン
+/// (mozcの「あ」/「A」トレイアイコンと同様)。HazkeyEngine::activate()で各入力
+/// コンテキストのステータスエリアへ追加する。
+class HazkeyModeAction : public Action {
+   public:
+    HazkeyModeAction(HazkeyEngine *engine) : engine_(engine) {}
+
+    std::string shortText(InputContext *ic) const override;
+    std::string icon(InputContext *ic) const override;
+    void activate(InputContext *ic) override;
+
+   private:
+    HazkeyEngine *engine_;
+};
 
 /// Fcitx 5からのイベントを入力状態とサーバへ橋渡しするエンジン
 class HazkeyEngine : public InputMethodEngineV2 {
@@ -32,6 +50,14 @@ class HazkeyEngine : public InputMethodEngineV2 {
 
     /// Fcitx 5からのリセット要求に応じて、入力状態を消去する
     void reset(const InputMethodEntry &, InputContextEvent &) override;
+
+    /// 現在のDirect Input/日本語入力サブモードのアイコン名を返す
+    /// (StatusAreaのアクションとは別に、トレイ/パネルがこちらを直接問い合わせる)
+    std::string subModeIconImpl(const InputMethodEntry &entry,
+                                InputContext &ic) override;
+    /// 現在のDirect Input/日本語入力サブモードのラベル (「A」/「あ」) を返す
+    std::string subModeLabelImpl(const InputMethodEntry &entry,
+                                 InputContext &ic) override;
 
     /// 入力コンテキスト状態のプロパティ生成ファクトリを返す
     auto factory() const { return &factory_; }
@@ -69,6 +95,7 @@ class HazkeyEngine : public InputMethodEngineV2 {
     HazkeyFrontendHooksGuard frontendHooksGuard_;   ///< 共通transport用fcitxフック
     HazkeyServerConnector server_;                  ///< サーバ通信接続
     iconv_t conv_;                                  ///< 予約済み文字コード変換ハンドル
+    HazkeyModeAction modeAction_;                   ///< Direct Input/日本語入力のステータスエリア表示
 };
 
 /// Fcitx 5アドオンマネージャー向けエンジン生成器
