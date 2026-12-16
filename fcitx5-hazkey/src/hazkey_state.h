@@ -2,6 +2,7 @@
 #define _FCITX5_HAZKEY_HAZKEY_STATE_H_
 
 #include <fcitx-utils/event.h>
+#include <fcitx-utils/eventloopinterface.h>
 #include <fcitx-utils/key.h>
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputpanel.h>
@@ -76,6 +77,19 @@ class HazkeyState : public InputContextProperty {
      */
     void noteSurroundingTextUpdated();
 
+    /** @brief Direct Input (無変換) が有効かを返す
+     *  @note 有効な間はキーをアプリケーションへそのまま通す
+     */
+    bool isDirectInputMode() const { return isDirectInputMode_; }
+    /** @brief Direct Inputへ切り替える
+     *  @note 切替前に組成があれば確定してから状態を初期化する
+     */
+    void enterDirectInputMode();
+    /** @brief 日本語入力 (ひらがな) へ切り替える
+     *  @note エンジン有効化時や[ひらがな]キーで呼ぶ
+     */
+    void exitDirectInputMode();
+
    private:
     /** @brief 直接変換で指定する出力文字種 */
     enum class ConversionMode {
@@ -112,6 +126,10 @@ class HazkeyState : public InputContextProperty {
     void handleLiveConvertToggle([[maybe_unused]] KeyEvent& event);
     /** @brief サーバのニューラル変換設定を切り替える */
     void handleZenzaiToggle();
+    /** @brief Direct Input/日本語入力の切替直後に、入力カーソル付近へ一時的に状態を表示する
+     *  @note 短い遅延の後、AuxUp表示を消す
+     */
+    void showModeChangeTip();
     /** @brief サーバ側の保留確定を維持したままUIとローカル状態をリセットする
      *  @note newComposingTextを呼ばず、確定RPCの結果に応じた組成の初期化は呼び出し側に任せる
      */
@@ -332,6 +350,11 @@ class HazkeyState : public InputContextProperty {
     // 入力・候補状態
     bool isClauseBoundaryAdjusting_ = false;  ///< 文節境界を調整中か
     bool isDirectConversionMode_ = false;     ///< 直接変換後の入力状態か
+    // isDirectConversionMode_ (文節単位の直接変換) とは独立した、エンジン全体の
+    // Direct Input (無変換/ひらがなキーでの切替)。新しい入力コンテキスト (ウィンドウ)
+    // はユーザーが明示的に日本語入力へ切り替えるまでDirect Inputのまま開始する。
+    bool isDirectInputMode_ = true;
+    std::unique_ptr<EventSourceTime> modeTipTimer_;  ///< モード切替時の一時表示を消すタイマー
     hazkey::frontend::CompositionSurroundingFreeze
         surroundingFreeze_;                   ///< 組成開始時に固定した周辺テキスト (preedit混入の防止)
     bool shiftPressedAlone_ = false;          ///< [Shift]単独押下を追跡中か
@@ -344,7 +367,7 @@ class HazkeyState : public InputContextProperty {
     fcitx::Key zenzaiToggleHotkey_{"Control+Alt+Z"};   ///< [Ctrl] + [Alt] + [Z]ニューラル変換切替ホットキー
     fcitx::Key acceptPredictionHotkey_{"F5"};          ///< [F5]予測候補受入ホットキー
     fcitx::Key deleteLearningHotkey_{"Control+D"};     ///< [Ctrl] + [D]学習データ削除ホットキー
-    fcitx::Key kanaCycleHotkey_{"Muhenkan"};           ///< [無変換]カナ種切替ホットキー (無効なキーは無効化を表す)
+    fcitx::Key kanaCycleHotkey_{"Zenkaku_Hankaku"};    ///< [全角/半角]カナ種切替ホットキー (無効なキーは無効化を表す)
     fcitx::Key undoCommitHotkey_{"Control+Alt+U"};     ///< [Ctrl] + [Alt] + [U]確定取消ホットキー (無効なキーは無効化を表す)
     std::optional<hazkey::frontend::LastCommitWindow> lastCommit_;  ///< 直前全確定の取消窓 (1件のみ保持)
     bool lastCommitNeedsReport_ = false;  ///< 取消窓が確定後の周辺テキスト報告を待つか

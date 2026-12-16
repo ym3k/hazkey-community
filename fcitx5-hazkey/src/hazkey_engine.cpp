@@ -1,10 +1,32 @@
 #include "hazkey_engine.h"
 #include <fcitx-utils/macros.h>
+#include <fcitx/statusarea.h>
 #include "hazkey_server_connector.h"
 #include "hazkey_state.h"
 #include "hazkey_constants.h"
 
 namespace fcitx {
+
+std::string HazkeyModeAction::shortText(InputContext *ic) const {
+    auto state = ic->propertyFor(engine_->factory());
+    return state->isDirectInputMode() ? _("A") : _("あ");
+}
+
+std::string HazkeyModeAction::icon(InputContext *ic) const {
+    auto state = ic->propertyFor(engine_->factory());
+    return state->isDirectInputMode() ? "hazkey-community-mode-direct"
+                                       : "hazkey-community-mode-hiragana";
+}
+
+void HazkeyModeAction::activate(InputContext *ic) {
+    auto state = ic->propertyFor(engine_->factory());
+    if (state->isDirectInputMode()) {
+        state->exitDirectInputMode();
+    } else {
+        state->enterDirectInputMode();
+    }
+    ic->updateUserInterface(UserInterfaceComponent::StatusArea);
+}
 
 namespace {
 
@@ -29,11 +51,15 @@ bool isSecureInput(InputContext *inputContext) {
 HazkeyEngine::HazkeyEngine(Instance *instance)
     : instance_(instance), factory_([this](InputContext &ic) {
           return new HazkeyState(this, &ic);
-      }) {
+      }), modeAction_(this) {
     // server_はメンバ初期化時にデフォルトコンストラクターで接続済み
     // 以前のserver_代入では、接続器をもう1つ生成して、fdを浅く代入して接続をリークしていた
     // 現在は接続器がfdを所有するためコピーできず、該当代入は削除済み
     instance->inputContextManager().registerProperty("hazkeyCommunityState", &factory_);
+    // "-community"でアクションIDを分け、同一fcitx5プロセス内で上流版の
+    // "hazkey-mode"アクションと衝突しないようにする
+    modeAction_.registerAction("hazkey-community-mode",
+                               &instance->userInterfaceManager());
     // 確定取消の補助基準は、確定後にアプリケーションから周辺テキストの報告が届いたかを確認して成立させる
     // 確定を反映した報告なら、Zenzai文脈の持ち越しも捨てる
     surroundingTextWatcher_ = instance->watchEvent(
@@ -84,7 +110,14 @@ void HazkeyEngine::activate([[maybe_unused]] const InputMethodEntry &entry,
     state->reset();
     state->discardSurroundingCarry();
     state->invalidateServerProfile();
+    // Direct Inputモードはあえてここでリセットしない: isDirectInputMode_は
+    // 入力コンテキストごとの状態なので、フォーカスが移ってもウィンドウごとに
+    // 日本語/Direct Inputのモードを保持する。StatusGroup::InputMethodは
+    // activate()の直前にfcitx5本体がクリアするため、ここで毎回追加し直す。
+    inputContext->statusArea().addAction(StatusGroup::InputMethod,
+                                         &modeAction_);
     inputContext->updateUserInterface(UserInterfaceComponent::InputPanel);
+    inputContext->updateUserInterface(UserInterfaceComponent::StatusArea);
 }
 
 /// 無効化時に必要なpreeditの確定を行い、状態を消去する
@@ -171,6 +204,21 @@ void HazkeyEngine::reloadConfig() {
 /// ここでサーバを起動すると、新しいサーバはSIGTERMを受け取らずに停止タイムアウトまで残り、ログアウトを妨げるため再接続しない
 void HazkeyEngine::save() {
     server_.saveLearningData(/*tryConnect=*/false);
+}
+
+/// 現在のDirect Input/日本語入力サブモードのアイコン名を返す
+std::string HazkeyEngine::subModeIconImpl(const InputMethodEntry &,
+                                          InputContext &ic) {
+    auto state = ic.propertyFor(&factory_);
+    return state->isDirectInputMode() ? "hazkey-community-mode-direct"
+                                      : "hazkey-community-mode-hiragana";
+}
+
+/// 現在のDirect Input/日本語入力サブモードのラベル (「A」/「あ」) を返す
+std::string HazkeyEngine::subModeLabelImpl(const InputMethodEntry &,
+                                           InputContext &ic) {
+    auto state = ic.propertyFor(&factory_);
+    return state->isDirectInputMode() ? _("A") : _("あ");
 }
 
 FCITX_ADDON_FACTORY(HazkeyEngineFactory);

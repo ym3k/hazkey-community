@@ -93,3 +93,18 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/hazkey-addon.conf" RENAME hazkey-comm
 
 fcitx5_translate_desktop_file(hazkey-im.conf.in hazkey-im.conf)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/hazkey-im.conf" RENAME hazkey-community.conf DESTINATION "${FCITX_INSTALL_PKGDATADIR}/inputmethod")
+
+# モード表示アイコン (日本語入力/Direct Input)、InputMethodEngineV2::subModeIconImpl経由で使用する
+# quickshellのSystemTray等、"status"コンテキストのスケーラブルSVGを解決しない実装もあるため、
+# hazkey-serverのメインアイコンと同じ"apps"コンテキスト・サイズでラスターPNGも配置する
+# ファイル名は上流版のfcitx5-hazkeyパッケージと共存できるよう"hazkey-community-"接頭辞を付ける
+set(HAZKEY_MODE_ICON_BASENAMES hazkey-community-mode-hiragana hazkey-community-mode-direct)
+foreach(_mode_icon ${HAZKEY_MODE_ICON_BASENAMES})
+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../icons/${_mode_icon}.svg
+            DESTINATION ${CMAKE_INSTALL_FULL_DATADIR}/icons/hicolor/scalable/status)
+    foreach(_size 24 32 48 256)
+        install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../icons/${_mode_icon}_${_size}x${_size}.png
+                RENAME ${_mode_icon}.png
+                DESTINATION ${CMAKE_INSTALL_FULL_DATADIR}/icons/hicolor/${_size}x${_size}/apps)
+    endforeach()
+endforeach()

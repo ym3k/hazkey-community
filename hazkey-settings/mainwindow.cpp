@@ -1148,7 +1148,7 @@ bool MainWindow::loadCurrentConfig(bool fetchConfig) {
         const QString fcitxKanaCycleStr =
             currentProfile_->has_kana_cycle_hotkey()
                 ? QString::fromStdString(currentProfile_->kana_cycle_hotkey())
-                : QStringLiteral("Muhenkan");
+                : QStringLiteral("Zenkaku_Hankaku");
         ui_->kanaCycleHotkey->setKeySequence(qKeySequenceFromFcitxKeyString(fcitxKanaCycleStr));
     }
     // 確定取消ホットキー

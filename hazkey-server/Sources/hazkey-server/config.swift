@@ -538,7 +538,7 @@ class HazkeyServerConfig {
         newConf.autoConvertHotkey = "Control+Shift+L"
         newConf.acceptPredictionHotkey = "F5"
         newConf.zenzaiToggleHotkey = "Control+Alt+Z"
-        newConf.kanaCycleHotkey = "Muhenkan"
+        newConf.kanaCycleHotkey = "Zenkaku_Hankaku"
         newConf.undoCommitHotkey = "Control+Alt+U"
         newConf.auxTextMode = Hazkey_Config_Profile.AuxTextMode.auxTextShowWhenCursorNotAtEnd
         newConf.suggestionListMode =
