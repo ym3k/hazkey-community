@@ -24,7 +24,7 @@ Qwen3ベースの**Jinen v2**モデルおよびRWKV-7ベースの**Nagamochi**�
 
 Fcitx 5フロントエンド (fcitx5-hazkey-community) およびIBusフロントエンド (ibus-hazkey-community) を同梱します。  
 
-本リポジトリは、[7ka-Hiira/hazkey](https://github.com/7ka-Hiira/hazkey)をベースにしたものであり、現在のバージョンは**v0.2.51**です。  
+本リポジトリは、[7ka-Hiira/hazkey](https://github.com/7ka-Hiira/hazkey)をベースにしたものであり、現在のバージョンは**v0.2.52**です。  
 
 > [!NOTE]  
 > **上流版 (Hazkey公式) の情報**  
@@ -36,6 +36,20 @@ Fcitx 5フロントエンド (fcitx5-hazkey-community) およびIBusフロント
 > [!IMPORTANT]  
 > **ソフトウェア設計書**  
 > 
+> - [機能概要書](./specifications/Functional_Overview/):  
+>   - [日本語入力・変換](./specifications/Functional_Overview/%5B機能概要書%5D日本語入力・変換.xlsx):  
+>     - 機能概要  
+>     - 画面遷移  
+>     - DFD  
+>   - [設定](./specifications/Functional_Overview/%5B機能概要書%5D設定.xlsx):  
+>     - 機能概要  
+>     - 画面遷移  
+>     - DFD  
+>     - 設定画面のレイアウト・画面処理記述・項目一覧  
+>   - [導入・運用](./specifications/Functional_Overview/%5B機能概要書%5D導入・運用.xlsx):  
+>     - 機能概要  
+>     - 画面遷移  
+>     - DFD  
 > - [通信I/F定義書](./specifications/Communication_Interface/%5B通信IF定義書%5DHazkey_Community.xlsx):  
 >   - IPC (Unixドメインソケット) の接続仕様  
 >   - 要求/応答電文・シーケンス  
@@ -61,14 +75,6 @@ Fcitx 5フロントエンド (fcitx5-hazkey-community) およびIBusフロント
 >   - 推論ランタイム (llama.cppカスタマイズ版) によるニューラル推論  
 >   - 候補の確定  
 >   - 学習までの処理の流れ  
-> - [機能概要書](./specifications/xxx/%5B機能概要書%5DHazkey_Community.xlsx):  
->   作成中...  
->   - 機能概要  
->   - 画面遷移  
->   - データフローダイアグラム (DFD)  
->   - モックアップ  
->   - 画面処理定義  
->   - 項目一覧  
 
 <br>
 
@@ -529,8 +535,15 @@ sudo apt install protobuf-compiler python3-protobuf
 計測は以下のコマンドで実行します。  
 
 ```sh
+# パッケージ (/usr) へインストールした場合 (/usr/localの場合は--prefix /usr/local)
+python3 hazkey-server/benchmark/zenzai_benchmark.py latency --prefix /usr
+python3 hazkey-server/benchmark/zenzai_benchmark.py long-reading --prefix /usr
+
+# /opt等へインストールした場合 (CMAKE_INSTALL_PREFIXに指定した値)
+python3 hazkey-server/benchmark/zenzai_benchmark.py latency --prefix /opt/hazkey-community
+
+# ビルドツリーのサーバを使用する場合
 python3 hazkey-server/benchmark/zenzai_benchmark.py latency --build-dir build
-python3 hazkey-server/benchmark/zenzai_benchmark.py long-reading --build-dir build
 
 ninja -C build hazkey-decode-bench
 python3 hazkey-server/benchmark/zenzai_benchmark.py cpu-decode --bench build/bin/hazkey-decode-bench
