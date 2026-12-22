@@ -24,7 +24,7 @@ Qwen3ベースの**Jinen v2**モデルおよびRWKV-7ベースの**Nagamochi**�
 
 Fcitx 5フロントエンド (fcitx5-hazkey-community) およびIBusフロントエンド (ibus-hazkey-community) を同梱します。  
 
-本リポジトリは、[7ka-Hiira/hazkey](https://github.com/7ka-Hiira/hazkey)をベースにしたものであり、現在のバージョンは**v0.2.52**です。  
+本リポジトリは、[7ka-Hiira/hazkey](https://github.com/7ka-Hiira/hazkey)をベースにしたものであり、現在のバージョンは**v0.2.53**です。  
 
 > [!NOTE]  
 > **上流版 (Hazkey公式) の情報**  
@@ -498,19 +498,29 @@ RPM / DEBパッケージで`/usr`にインストールした場合は、通常�
 
 ## ベンチマーク
 
-ソースツリーの`hazkey-server/benchmark/zenzai_benchmark.py`で、ニューラル変換の速度を自分の環境で計測できます。  
+ソースツリーの`hazkey-server/benchmark/neural_benchmark.py`で、ニューラル変換の速度を自分の環境で計測できます。  
 稼働中のサーバ・設定・学習データには触れません。  
+
+<br>
 
 | サブコマンド | 計測する内容 |
 |:---|:---|
 | `latency` | 候補生成1回あたりの平均所要時間とニューラル推論が占める割合 |
 | `long-reading` | 長い読み (30〜75文字) を一括入力した後の変換1回の所要時間 |
 | `cpu-decode` | CPUの命令セット (SSE4.2・AVX・AVX2・AVX-512) ごとの1回の復号の時間 |
-| `report` | インストール済みのパッケージで環境情報と`latency`を計測し、<br>GitHub issueへ添付可能なMarkdownを出力する。(開発へのフィードバック用) |
+| `report` | インストール済みのパッケージで環境情報と`latency`を計測して、<br>GitHub issueへ添付可能なMarkdownを出力する。<br>(開発へのフィードバック用) |
+
+<br>
 
 - `latency`と`long-reading`は、CPUと利用できるVulkanのデバイス (GPU / iGPU) ごとに計測します。  
-  Pythonのprotobufパッケージと`protoc`コマンドが必要です。(インストール方法は下記を参照)  
+  Pythonのprotobufパッケージと`protoc`コマンドが必要です。  
+  (インストール方法は、下記を参照)  
 - `cpu-decode`は、先にビルドした`hazkey-decode-bench`を使用します。  
+- 変換の遅れ (通信・本体・変換エンジン・llama.cpp・待機等の層ごとの切り分けを含む) や異常終了の原因を調べる場合は、  
+  `hazkey-server/benchmark/neural_diagnose.py`を使用します。  
+  (詳細は、[トラブルシューティング](./docs/troubleshooting.md#変換の遅れや異常終了の原因を調べる)を参照)  
+
+<br>
 
 Pythonのprotobufパッケージと`protoc`コマンドは、以下のコマンドでインストールします。  
 
@@ -536,17 +546,17 @@ sudo apt install protobuf-compiler python3-protobuf
 
 ```sh
 # パッケージ (/usr) へインストールした場合 (/usr/localの場合は--prefix /usr/local)
-python3 hazkey-server/benchmark/zenzai_benchmark.py latency --prefix /usr
-python3 hazkey-server/benchmark/zenzai_benchmark.py long-reading --prefix /usr
+python3 hazkey-server/benchmark/neural_benchmark.py latency --prefix /usr
+python3 hazkey-server/benchmark/neural_benchmark.py long-reading --prefix /usr
 
 # /opt等へインストールした場合 (CMAKE_INSTALL_PREFIXに指定した値)
-python3 hazkey-server/benchmark/zenzai_benchmark.py latency --prefix /opt/hazkey-community
+python3 hazkey-server/benchmark/neural_benchmark.py latency --prefix /opt/hazkey-community
 
 # ビルドツリーのサーバを使用する場合
-python3 hazkey-server/benchmark/zenzai_benchmark.py latency --build-dir build
+python3 hazkey-server/benchmark/neural_benchmark.py latency --build-dir build
 
 ninja -C build hazkey-decode-bench
-python3 hazkey-server/benchmark/zenzai_benchmark.py cpu-decode --bench build/bin/hazkey-decode-bench
+python3 hazkey-server/benchmark/neural_benchmark.py cpu-decode --bench build/bin/hazkey-decode-bench
 ```
 
 インストール済みのパッケージで計測し、結果を開発者へ送信する場合は、`report`を使用します。  
