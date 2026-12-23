@@ -9,6 +9,9 @@ add_library(fcitx5-hazkey SHARED
 
 # protobuf生成はhazkey-frontend-commonへ移して、両フロントエンドで1度だけ行う
 # fcitx5-hazkey-communityは、そのライブラリをリンクする
+# 設定画面(Qt GUI)をステータスエリアから起動するために使う絶対パス (PATH検索はしない)
+# 本体はhazkey-settings/CMakeLists.txtが${CMAKE_INSTALL_FULL_BINDIR}へインストールする
+set(HAZKEY_SETTINGS_EXECUTABLE_PATH "${CMAKE_INSTALL_FULL_BINDIR}/hazkey-community-settings")
 # hazkey_constants.hには、アドオンのPROJECT_VERSIONを埋め込むため、ここで生成する
 configure_file(hazkey_constants.h.in hazkey_constants.h @ONLY)
 

@@ -33,6 +33,15 @@ class HazkeyModeAction : public Action {
     HazkeyEngine *engine_;
 };
 
+/// トレイアイコンの右クリックメニューからHazkeyの設定画面(Qt GUI)を
+/// 直接起動するためのアクション
+class HazkeySettingsAction : public Action {
+   public:
+    std::string shortText(InputContext *) const override;
+    std::string icon(InputContext *) const override;
+    void activate(InputContext *) override;
+};
+
 /// Fcitx 5からのイベントを入力状態とサーバへ橋渡しするエンジン
 class HazkeyEngine : public InputMethodEngineV2 {
    public:
@@ -96,6 +105,7 @@ class HazkeyEngine : public InputMethodEngineV2 {
     HazkeyServerConnector server_;                  ///< サーバ通信接続
     iconv_t conv_;                                  ///< 予約済み文字コード変換ハンドル
     HazkeyModeAction modeAction_;                   ///< Direct Input/日本語入力のステータスエリア表示
+    HazkeySettingsAction settingsAction_;            ///< 設定画面を開くステータスエリア項目
 };
 
 /// Fcitx 5アドオンマネージャー向けエンジン生成器
