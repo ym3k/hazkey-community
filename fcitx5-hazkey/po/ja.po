@@ -43,3 +43,6 @@ msgstr "[Tabキーで選択] インジケーターを表示する"
 
 msgid "Open Hazkey Community Settings"
 msgstr "Hazkey Communityの設定を開く"
+
+msgid "Hazkey Community Settings"
+msgstr "Hazkey Communityの設定"
