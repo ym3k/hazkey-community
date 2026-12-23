@@ -30,7 +30,7 @@ void HazkeyModeAction::activate(InputContext *ic) {
 }
 
 std::string HazkeySettingsAction::shortText(InputContext *) const {
-    return _("Hazkeyの設定");
+    return _("Hazkey Community Settings");
 }
 
 std::string HazkeySettingsAction::icon(InputContext *) const {
