@@ -1,5 +1,6 @@
 #include "hazkey_engine.h"
 #include <fcitx-utils/macros.h>
+#include <fcitx-utils/misc.h>
 #include <fcitx/statusarea.h>
 #include "hazkey_server_connector.h"
 #include "hazkey_state.h"
@@ -26,6 +27,19 @@ void HazkeyModeAction::activate(InputContext *ic) {
         state->enterDirectInputMode();
     }
     ic->updateUserInterface(UserInterfaceComponent::StatusArea);
+}
+
+std::string HazkeySettingsAction::shortText(InputContext *) const {
+    return _("Hazkeyの設定");
+}
+
+std::string HazkeySettingsAction::icon(InputContext *) const {
+    return "configure";
+}
+
+void HazkeySettingsAction::activate(InputContext *) {
+    // PATH検索はせず、インストール先の絶対パスを直接起動する
+    startProcess({HAZKEY_SETTINGS_EXECUTABLE_PATH});
 }
 
 namespace {
@@ -60,6 +74,10 @@ HazkeyEngine::HazkeyEngine(Instance *instance)
     // "hazkey-mode"アクションと衝突しないようにする
     modeAction_.registerAction("hazkey-community-mode",
                                &instance->userInterfaceManager());
+    // 設定画面を開くステータスエリア項目も、モードアイコンと同じく
+    // "-community"でアクションIDを分けて上流版との衝突を避ける
+    settingsAction_.registerAction("hazkey-community-settings",
+                                   &instance->userInterfaceManager());
     // 確定取消の補助基準は、確定後にアプリケーションから周辺テキストの報告が届いたかを確認して成立させる
     // 確定を反映した報告なら、Zenzai文脈の持ち越しも捨てる
     surroundingTextWatcher_ = instance->watchEvent(
@@ -116,6 +134,8 @@ void HazkeyEngine::activate([[maybe_unused]] const InputMethodEntry &entry,
     // activate()の直前にfcitx5本体がクリアするため、ここで毎回追加し直す。
     inputContext->statusArea().addAction(StatusGroup::InputMethod,
                                          &modeAction_);
+    inputContext->statusArea().addAction(StatusGroup::InputMethod,
+                                         &settingsAction_);
     inputContext->updateUserInterface(UserInterfaceComponent::InputPanel);
     inputContext->updateUserInterface(UserInterfaceComponent::StatusArea);
 }
