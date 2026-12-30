@@ -347,11 +347,13 @@ const QVector<ZenzaiModelFamily>& availableZenzaiModelFamilies() {
      * @brief アプリケーションが提供する固定モデル系列カタログ
      *
      * @details 各エントリのURL、SHA256、表示サイズ、推奨フラグ、旧世代フラグ、期待バイト数はアプリケーションデータ契約の一部であり、実行時には変更されない
-     *          先頭3件は単一バリアントのzenz系列 (推奨の現行small、小容量のxsmall、旧世代small) であり、
-     *          続く2件はjinen-v2 small/xsmall系列 (各4量子化バリアント)、末尾2件はNagamochi v1 Stage 1/2系列 (各1バリアント) である
+     *          先頭4件は単一バリアントのzenz系列であり、
+     *          順に推奨の現行small、zenz-v3.5-xsmall、小容量のxsmall、旧世代smallが並ぶ
+     *          続く2件はjinen-v2 small/xsmall系列 (各4量子化バリアント)、末尾1件はNagamochi v1 Stage 2系列 (1バリアント) である
      *          全バリアントのexpectedBytesは実測値である (zenz系列はHugging Faceが返すx-linked-sizeで、同時に返るx-linked-etagがここに固定したSHA256と一致することを確認済み)
      *          このためダウンロードは全て正確なサイズ検証と上限判定の対象となり、未知サイズ用の上限 (kUnknownSizeModelDownloadLimitBytes) はカタログ外のオプションに対する安全網にとどまる
-     *          zenz系列の帰属フィールド (author/sourceUrl/licenseName/licenseUrl) は空のままで、帰属を要求するjinen系列とNagamochi系列のみ作成者・配布元・ライセンスの情報を保持する
+     *          zenz-v3.5-xsmallを除くzenz系列の帰属フィールド (author/sourceUrl/licenseName/licenseUrl) は空のままで、
+     *          zenz-v3.5-xsmall系列、jinen系列、Nagamochi系列は作成者・配布元・ライセンスの情報を保持する
      */
     static const QVector<ZenzaiModelFamily> families = {
         /** @brief 推奨される現行small系列 (単一バリアント、約74[MB]) */
@@ -359,13 +361,13 @@ const QVector<ZenzaiModelFamily>& availableZenzaiModelFamilies() {
             QStringLiteral("zenz-v3.2-small"),
             QStringLiteral("zenz-v3.2-small"),
             QCoreApplication::translate("MainWindow",
-                              "Recommended: Latest version. Best conversion accuracy."),
+                              "Recommended: Best conversion accuracy."),
             {
                 {
                     QStringLiteral("zenz-v3.2-small"),
                     QStringLiteral("zenz-v3.2-small (Q5_K_M)"),
                     QCoreApplication::translate("MainWindow",
-                                      "Recommended: Latest version. Best conversion accuracy."),
+                                      "Recommended: Best conversion accuracy."),
                     QStringLiteral(
                         "https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf/resolve/"
                         "main/ggml-model-Q5_K_M.gguf"),
@@ -382,6 +384,41 @@ const QVector<ZenzaiModelFamily>& availableZenzaiModelFamilies() {
             QString(), // 配布元URL (帰属表示なしのため空)
             QString(), // ライセンス名 (帰属表示なしのため空)
             QString(), // ライセンスURL (帰属表示なしのため空)
+            true,      // 条件付け対応
+            true,      // 右文脈対応
+            true,      // アラインメント区切り対応
+        },
+        /** @brief 新しい構造 (zenz-hc4) の小容量系列 (単一バリアント、約58[MB]) */
+        {
+            QStringLiteral("zenz-v3.5-xsmall"),
+            QStringLiteral("zenz-v3.5-xsmall"),
+            QCoreApplication::translate(
+                "MainWindow",
+                "Small model with a new architecture.\n"
+                "Lighter than zenz-v3.2-small, with lower accuracy."),
+            {
+                {
+                    QStringLiteral("zenz-v3.5-xsmall"),
+                    QStringLiteral("zenz-v3.5-xsmall (Q8_0)"),
+                    QCoreApplication::translate(
+                        "MainWindow",
+                        "Small model with a new architecture.\n"
+                        "Lighter than zenz-v3.2-small, with lower accuracy."),
+                    QStringLiteral(
+                        "https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf/resolve/"
+                        "3f1dd14ab8e172e9be09ed02b9772678b9b5705a/ggml-model-Q8_0.gguf"),
+                    QStringLiteral(
+                        "47267b1158ef284d6b1229afd96c66ac6e1c520c41f73219792c49c9381df64b"),
+                    QStringLiteral("~58 MB"),
+                    false,
+                    false,
+                    58415808,
+                },
+            },
+            QStringLiteral("Miwa-Keita"),
+            QStringLiteral("https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf"),
+            QStringLiteral("CC-BY-SA-4.0"),
+            QStringLiteral("https://creativecommons.org/licenses/by-sa/4.0/"),
             true,      // 条件付け対応
             true,      // 右文脈対応
             true,      // アラインメント区切り対応
@@ -601,44 +638,6 @@ const QVector<ZenzaiModelFamily>& availableZenzaiModelFamilies() {
             // jinen-v2系は条件トークンによる条件付けを持たない
             false,
         },
-        /** @brief Nagamochi v1 Stage 1系列 (RWKV-7、単一バリアント、約79[MB]) */
-        {
-            QStringLiteral("nagamochi-v1-stage1"),
-            QStringLiteral("nagamochi-v1-stage1"),
-            QCoreApplication::translate(
-                "MainWindow",
-                "Nagamochi v1 (RWKV-7) Stage 1.\n"
-                "Recommended among the Nagamochi models.\n"
-                "Trained on the same data as zenz."),
-            {
-                {
-                    QStringLiteral("nagamochi-v1-stage1-Q5_K_M"),
-                    QStringLiteral("nagamochi-v1-stage1 (Q5_K_M)"),
-                    QCoreApplication::translate(
-                        "MainWindow",
-                        "Nagamochi v1 (RWKV-7) Stage 1.\n"
-                        "Recommended among the Nagamochi models.\n"
-                        "Trained on the same data as zenz."),
-                    QStringLiteral(
-                        "https://huggingface.co/Miwa-Keita/nagamochi-v1-stage1-gguf/resolve/"
-                        "22c428a19cd1b8f7380a4ea7f7b876ae1c263047/model-Q5_K_M.gguf"),
-                    QStringLiteral(
-                        "e0fe34a7d8d3c3411d81834436d26745b4c61cbafab541bda9a8cc5728f0f952"),
-                    QStringLiteral("~79 MB"),
-                    false,
-                    false,
-                    79340960,
-                    QStringLiteral("Q5_K_M"),
-                },
-            },
-            QStringLiteral("Miwa-Keita"),
-            QStringLiteral("https://huggingface.co/Miwa-Keita/nagamochi-v1-stage1-gguf"),
-            QStringLiteral("Apache-2.0 (weights) / CC-BY-SA-4.0 (tokenizer)"),
-            QStringLiteral("https://www.apache.org/licenses/LICENSE-2.0"),
-            true,      // 条件付け対応 (zenzと同じプロンプト形式)
-            true,      // 右文脈対応
-            true,      // アラインメント区切り対応
-        },
         /** @brief Nagamochi v1 Stage 2系列 (RWKV-7、単一バリアント、約79[MB]) */
         {
             QStringLiteral("nagamochi-v1-stage2"),
@@ -647,8 +646,7 @@ const QVector<ZenzaiModelFamily>& availableZenzaiModelFamilies() {
                 "MainWindow",
                 "Nagamochi v1 (RWKV-7) Stage 2.\n"
                 "Extra training with input history and corrections.\n"
-                "Less accurate than Stage 1 without context.\n"
-                "Records and uses correction history while input history is enabled."),
+                "Records corrected conversions and uses them for similar input while input history is enabled."),
             {
                 {
                     QStringLiteral("nagamochi-v1-stage2-Q5_K_M"),
@@ -657,8 +655,7 @@ const QVector<ZenzaiModelFamily>& availableZenzaiModelFamilies() {
                         "MainWindow",
                         "Nagamochi v1 (RWKV-7) Stage 2.\n"
                         "Extra training with input history and corrections.\n"
-                        "Less accurate than Stage 1 without context.\n"
-                        "Records and uses correction history while input history is enabled."),
+                        "Records corrected conversions and uses them for similar input while input history is enabled."),
                     QStringLiteral(
                         "https://huggingface.co/Miwa-Keita/nagamochi-v1-stage2-gguf/resolve/"
                         "f8c94fb3efe4915b21dddf8bdeafd3a27682d8d4/model-Q5_K_M.gguf"),
@@ -688,7 +685,7 @@ const QVector<ZenzaiModelOption>& availableZenzaiModels() {
      * @brief 系列カタログを平坦化したアーティファクト一覧
      *
      * @details availableZenzaiModelFamilies()の各系列のvariantsを順に連結したもので、従来の呼び出し側 (mainwindow.cpp等) との互換性を保つ
-     *          先頭3件はzenz単一バリアントで従来と同一の順序・値である
+     *          先頭4件はzenz系列の単一バリアントである
      */
     static const QVector<ZenzaiModelOption> options = []() {
         QVector<ZenzaiModelOption> flat;
@@ -762,13 +759,32 @@ QString ggufArchitecture(const QString& filePath) {
     return architecture;
 }
 
+namespace {
+// GGUFのアーキテクチャがrwkv7 (Nagamochi) かを判定する
+// 値をパスとして読めない場合は、管理ディレクトリのモデルキーとして読む (カタログから外したモデルが有効な場合)
+bool hasRwkv7Architecture(const QString& modelKeyOrPath) {
+    QString architecture = ggufArchitecture(modelKeyOrPath);
+    if (architecture.isEmpty() && !modelKeyOrPath.isEmpty()) {
+        architecture = ggufArchitecture(ZenzaiModelManager::getModelPath(modelKeyOrPath));
+    }
+    return architecture.compare(QStringLiteral("rwkv7"), Qt::CaseInsensitive) == 0;
+}
+}  // namespace
+
+bool zenzaiModelIsNagamochi(const QString& modelKeyOrPath) {
+    if (const ZenzaiModelFamily* family = findZenzaiFamilyByKey(modelKeyOrPath)) {
+        return family->familyKey.startsWith(QStringLiteral("nagamochi-"));
+    }
+    return hasRwkv7Architecture(modelKeyOrPath);
+}
+
 bool zenzaiModelSupportsConditioning(const QString& modelKey) {
     if (const ZenzaiModelFamily* family = findZenzaiFamilyByKey(modelKey)) {
         return family->supportsConditioning;
     }
     // カタログ外 (カスタム重み等) はGGUFのアーキテクチャを優先し、
     // Nagamochi (rwkv7) はzenzと同じプロンプト形式で条件付けトークンを持つ
-    if (ggufArchitecture(modelKey).compare(QStringLiteral("rwkv7"), Qt::CaseInsensitive) == 0) {
+    if (hasRwkv7Architecture(modelKey)) {
         return true;
     }
     // それ以外はファイル名で推定して、不明な場合は有効側に倒す
@@ -810,7 +826,7 @@ bool zenzaiModelSupportsRightContext(const QString& modelKeyOrPath) {
         return family->supportsRightContext;
     }
     // カタログ外 (カスタム重み等) はGGUFのアーキテクチャを優先し、Nagamochi (rwkv7) は対応とする
-    if (ggufArchitecture(modelKeyOrPath).compare(QStringLiteral("rwkv7"), Qt::CaseInsensitive) == 0) {
+    if (hasRwkv7Architecture(modelKeyOrPath)) {
         return true;
     }
     // それ以外はファイル名で世代を推定する
@@ -832,7 +848,7 @@ bool zenzaiModelSupportsAlignmentSeparator(const QString& modelKeyOrPath) {
         return family->supportsAlignmentSeparator;
     }
     // カタログ外 (カスタム重み等) はGGUFのアーキテクチャを優先し、Nagamochi (rwkv7) は対応とする
-    if (ggufArchitecture(modelKeyOrPath).compare(QStringLiteral("rwkv7"), Qt::CaseInsensitive) == 0) {
+    if (hasRwkv7Architecture(modelKeyOrPath)) {
         return true;
     }
     // それ以外は右文脈と同じファイル名推定だが、判別不能は非対応側に倒す (右文脈とは逆)

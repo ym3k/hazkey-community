@@ -9,6 +9,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "candidate_annotation.h"
 #include "commands.pb.h"
@@ -57,23 +58,26 @@ class HazkeyCandidateWord : public CandidateWord {
     /// @param data サーバから受け取った候補
     /// @param selectCandidate 選択位置を通知する関数
     /// @param annotationAlignColumns 注記の位置を揃える表記の表示桁数 (一覧内の訂正候補の表記の最大桁数)
+    /// @param pinnedText 先頭に固定している表記 (一覧の行の表示から省く)
     HazkeyCandidateWord(const int index, const hazkey::commands::CandidatesResult_Candidate data, std::function<void(int)> selectCandidate,
-                        int annotationAlignColumns = 0)
-        : CandidateWord(Text(data.text())),
+                        int annotationAlignColumns = 0, std::string_view pinnedText = {})
+        : CandidateWord(Text(hazkey::frontend::candidateDisplayText(data.text(), pinnedText))),
           index_(index),
           candidate_(std::move(data.text())),
           hiragana_(std::move(data.sub_hiragana())),
           hasLearningEntry_(data.has_learning_entry()),
           isTypoCorrection_(data.is_typo_correction()),
           selectCandidate_(std::move(selectCandidate)) {
-        setText(Text(data.text()));
+        const std::string displayText =
+            hazkey::frontend::candidateDisplayText(data.text(), pinnedText);
+        setText(Text(displayText));
 #ifdef HAZKEY_HAS_CANDIDATE_COMMENT
         // 誤字の訂正候補には注記を付ける (確定・preeditには表記だけを使う)
         // 表記との間隔は、一覧内の訂正候補で注記の位置が揃うように空白で埋めた後に全角空白2個で空け、翻訳文字列には含めない
         // 注記の色は入力メソッドから指定できず、Fcitx 5のテーマ (CandidateCommentColor) に従う
         // 注記「*[訂正]*」だけを斜体にする (ClassicUIは斜体を描画し、Kimpanel等は書式を捨てて文字列のみ表示する)
         if (isTypoCorrection_) {
-            Text comment(hazkey::frontend::annotationGap(data.text(), annotationAlignColumns));
+            Text comment(hazkey::frontend::annotationGap(displayText, annotationAlignColumns));
             comment.append(_("*[訂正]*"), TextFormatFlag::Italic);
             setComment(std::move(comment));
         }
@@ -114,11 +118,15 @@ class HazkeyCandidateWord : public CandidateWord {
 class HazkeyCandidateList : public CommonCandidateList {
    public:
     using SelectionHandler = std::function<void(int)>;
+    using PagingHandler = std::function<void()>;
 
     /// サーバ候補から一覧を構築する
+    /// @param candidates サーバから受け取った候補
+    /// @param pinnedText 先頭に固定している表記 (一覧の行の表示から省く)
     HazkeyCandidateList(google::protobuf::RepeatedPtrField<
                         hazkey::commands::CandidatesResult_Candidate>
-                            candidates);
+                            candidates,
+                        std::string_view pinnedText = {});
 
     /// 候補UIのレイアウト方向を返す
     CandidateLayoutHint layoutHint() const override;
@@ -142,10 +150,16 @@ class HazkeyCandidateList : public CommonCandidateList {
     bool selectCandidate(int globalIndex);
     /// 候補選択時の通知先を設定する
     void setSelectionHandler(SelectionHandler selectionHandler);
+    /// 候補UIのページ移動 (next() / prev()) で選択中の候補が変わった時の通知先を設定する
+    void setPagingHandler(PagingHandler pagingHandler);
 
-    /// 次ページへ移動して、先頭候補にカーソルを置く
+    /// 候補UIから次ページ・前ページへ移動する (候補を選択中でページが変わった場合は通知する)
+    void next() override;
+    void prev() override;
+
+    /// 次ページへ移動して、先頭候補にカーソルを置く (通知はしないため、表示は呼び出し元が更新する)
     void nextPage();
-    /// 前ページへ移動して、先頭候補にカーソルを置く
+    /// 前ページへ移動して、先頭候補にカーソルを置く (通知はしないため、表示は呼び出し元が更新する)
     void prevPage();
 
     /// 表示中のページの先頭候補にカーソルを置く (候補が無い場合は何もしない)
@@ -155,7 +169,11 @@ class HazkeyCandidateList : public CommonCandidateList {
     bool focused() const;
 
    private:
+    /// 候補を選択中で、表示ページがpreviousPageから変わった場合に通知する
+    void notifyPaging(int previousPage) const;
+
     SelectionHandler selectionHandler_; ///< 候補選択時の通知先
+    PagingHandler pagingHandler_;       ///< 候補UIのページ移動時の通知先
 };
 
 /**
@@ -189,6 +207,21 @@ struct CandidateCommitDispatchResult {
 CandidateCommitDispatchResult executeCandidateCommit(
     InputContext* ic, HazkeyServerConnector& server,
     const HazkeyCandidateList& candidateList, const HazkeyPreedit& preedit);
+
+/**
+ * @brief 候補を選んだまま入力を続ける時に、選択中の候補の確定をサーバへ1回通知する
+ * @param server 確定RPCを送るサーバ接続
+ * @param candidateList 表示中の候補一覧 (nullptrも可)
+ * @param shownText アプリケーションへ確定する表示中の文字列
+ * @param isSuggestList candidateListが予測候補の一覧ならtrue
+ * @note アプリケーションへの送出は行わない (呼び出し側が表示中の文字列全体を送出する)
+ *       予測候補の一覧、候補が未選択、表示が「候補の表記 + 残りの読み」と異なる場合は通知しない
+ *       確定RPCが失敗しても再送しない
+ */
+void notifySelectedCandidateCommit(HazkeyServerConnector& server,
+                                   const HazkeyCandidateList* candidateList,
+                                   const std::string& shownText,
+                                   bool isSuggestList);
 
 }  // namespace fcitx
 
