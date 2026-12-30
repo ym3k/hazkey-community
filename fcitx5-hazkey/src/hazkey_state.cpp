@@ -231,18 +231,19 @@ void HazkeyState::keyEvent(KeyEvent& event) {
     secureInputDiscarded_ = false;
     FCITX_DEBUG() << "HazkeyState keyEvent";
 
-    // [無変換]は常にDirect Inputへ、専用の[ひらがな]キーは常に日本語入力へ切り替える
+    // 無修飾の[無変換]は常にDirect Inputへ、専用の[ひらがな]キーは常に日本語入力へ切り替える
     // (fcitx5-mozcの既定キー配置と同じ)。現在のモードに関わらず最優先で判定する。
+    // 修飾キー付き (例: [Shift] + [無変換]の全角直接入力切替) は、後段のfullwidthDirectHotkey_等の
+    // 判定に渡すため、ここでは無修飾のキーのみ厳密一致 (check()) で判定する
     if (!event.isRelease()) {
-        const auto keysym = event.key().sym();
-        if (keysym == FcitxKey_Muhenkan) {
+        if (event.key().check(Key(FcitxKey_Muhenkan))) {
             enterDirectInputMode();
             setAuxDownText(std::nullopt);
             ic_->updateUserInterface(UserInterfaceComponent::StatusArea);
             return event.filterAndAccept();
         }
-        if (keysym == FcitxKey_Hiragana_Katakana ||
-            keysym == FcitxKey_Hiragana) {
+        if (event.key().check(Key(FcitxKey_Hiragana_Katakana)) ||
+            event.key().check(Key(FcitxKey_Hiragana))) {
             exitDirectInputMode();
             setAuxDownText(std::nullopt);
             ic_->updateUserInterface(UserInterfaceComponent::StatusArea);
