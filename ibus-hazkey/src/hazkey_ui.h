@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "commands.pb.h"
 
 /** @brief IBusフロントエンドの描画と入力状態を担う名前空間 */
 namespace hazkey::ibus {
@@ -19,10 +20,10 @@ namespace hazkey::ibus {
 /**
  * @brief 候補テーブルへ渡す1件の候補
  *
- * 確定・preeditには表記 (text) だけを使い、注記は表示にだけ付ける
+ * 一覧の行の表示にのみ使用し、確定・preeditにはHazkeyCandidateの表記を使用する
  */
 struct LookupCandidate {
-    std::string text;               ///< 候補の表記
+    std::string text;               ///< 候補一覧の行に表示する表記 (固定中は先頭の固定表記を除く)
     bool isTypoCorrection = false;  ///< 誤字の訂正候補なら、true
 };
 
@@ -119,9 +120,11 @@ class HazkeyUi {
      * @param startChar 下線開始位置 (文字数単位)
      * @param endChar 下線終了位置 (文字数単位)
      * @param cursorChar カーソル位置 (文字数単位)
+     * @param pinnedLen 先頭に固定している表記の文字数 (背景色を付ける、固定が無い場合は0)
      */
     void updatePreeditRange(const std::string& text, glong startChar,
-                            glong endChar, guint cursorChar);
+                            glong endChar, guint cursorChar,
+                            glong pinnedLen = 0);
     /**
      * @brief 文字列全体をハイライトするpreeditを表示する
      * @param text 表示するpreedit文字列
@@ -185,17 +188,17 @@ class HazkeyUi {
 
     /**
      * @brief パネル用プロパティを登録して初期状態を反映する
-     * @param directInput 直接入力モードなら、true
+     * @param inputMode 現在の入力モード
      * @param zenzaiEnabled ニューラル変換が有効なら、true
      * @param liveConvertEnabled ライブ変換が有効なら、true
      */
-    void registerProperties(bool directInput, bool zenzaiEnabled,
-                            bool liveConvertEnabled);
+    void registerProperties(hazkey::commands::CurrentInputModeInfo::InputMode inputMode,
+                            bool zenzaiEnabled, bool liveConvertEnabled);
     /**
-     * @brief 入力モード表示 (あ/A) を更新する
-     * @param directInput 直接入力モードなら、true
+     * @brief 入力モード表示 (あ/A/Ａ) を更新する
+     * @param inputMode 現在の入力モード
      */
-    void updateInputModeProperty(bool directInput);
+    void updateInputModeProperty(hazkey::commands::CurrentInputModeInfo::InputMode inputMode);
     /**
      * @brief ニューラル変換の表示状態を更新する
      * @param enabled ニューラル変換が有効なら、true
@@ -239,12 +242,19 @@ class HazkeyUi {
     LookupSnapshot lookupSnapshot() const { return snapshot_; }
 
    private:
+    /**
+     * @brief フォーカス離脱時にIBusかクライアントが確定するプレエディットを表示する
+     * @param text 表示するプレエディット (浮動参照は送信時に消費される)
+     * @param cursorChar カーソル位置 (文字数単位)
+     */
+    void showPreedit(IBusText* text, guint cursorChar);
+
     IBusEngine* engine_;                             ///< 描画先のエンジン (所有しない)
 
     // IBus/GObject所有 (retire()で解放)
     IBusLookupTable* lookupTable_        = nullptr;  ///< 表示中の候補テーブル
     IBusPropList* propertyList_          = nullptr;  ///< 登録済みプロパティの一覧
-    IBusProperty* inputModeProperty_     = nullptr;  ///< 入力モード表示 (あ/A)
+    IBusProperty* inputModeProperty_     = nullptr;  ///< 入力モード表示 (あ/A/Ａ)
     IBusProperty* zenzaiProperty_        = nullptr;  ///< ニューラル変換の切替表示
     IBusProperty* liveConvertProperty_   = nullptr;  ///< ライブ変換の切替表示
     /**
@@ -260,7 +270,8 @@ class HazkeyUi {
 
     // プロパティ状態 (再登録判定用)
     bool propertiesRegistered_ = false;  ///< プロパティを登録済みなら、true
-    bool inputModeDirect_ = false;       ///< 直接入力モードなら、true
+    hazkey::commands::CurrentInputModeInfo::InputMode inputMode_ =
+        hazkey::commands::CurrentInputModeInfo::NORMAL;  ///< 表示中の入力モード
     bool zenzaiChecked_ = false;         ///< ニューラル変換が有効なら、true
     bool liveConvertChecked_ = false;    ///< ライブ変換が有効なら、true
 

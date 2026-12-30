@@ -230,6 +230,8 @@ class MainWindow : public QWidget {
      * @param isKana かなモードならtrue (句読点・数字・記号・引用符・括弧を無効化する)
      */
     void updateKanaModeControls(bool isKana);
+    /** @brief 有効なキーマップに[JIS Kana]があるかに応じてかな数字段のチェックボックスを切り替える */
+    void updateKanaDigitRowInputUi();
     /**
      * @brief Basicタブのコンボから現在の選択インデックスを読み出す
      * @return Basicタブのコンボ選択値
@@ -329,12 +331,14 @@ class MainWindow : public QWidget {
     /**
      * @brief 有効なニューラル変換モデルの右文脈・アラインメント区切り対応可否と文脈変換の有効状態に合わせて
      *        右文脈とアラインメント区切りのチェックボックスおよびラベルの有効状態を更新する
+     *        Nagamochiの訂正履歴とユーザ辞書の語の履歴の2項目も、同じ契機で更新する
      *
-     * @details AIタブ全体が利用可能な場合に限り、チェック状態は変更せずグレーアウトのみ行う
+     * @details AIタブ全体が利用可能な場合に限り、チェック状態は変更せずグレーアウトと表示の切替のみ行う
      *          カスタム重み使用時はファイル名とGGUFのアーキテクチャ (rwkv7はNagamochi) で推定し、管理モデル使用時はカタログのsupportsRightContext (右文脈) とsupportsAlignmentSeparator (アラインメント区切り) を使用する
      *          右文脈はモデル対応、かつ、「文脈変換を使用」がONの時のみ有効
      *          アラインメント区切りはモデルの厳格な対応判定 (判別不能は非対応) のみで有効し、文脈変換には連動しない
      *          非対応モデルでは既存の理由ツールチップを、文脈変換OFFでは追加の理由ツールチップを示す
+     *          Nagamochiの2項目は、有効なモデル (カスタム重み使用時はそのファイル) がNagamochiの時のみ表示
      *          UI状態の読み取り専用でdirtyには触れない
      */
     void updateRightContextUi();
@@ -347,6 +351,14 @@ class MainWindow : public QWidget {
      *          UI状態の読み取り専用でdirtyには触れない
      */
     void updateGpuKeepaliveUi();
+    /**
+     * @brief ニューラル変換の有効状態に合わせて候補の固定・解除ホットキーの有効状態とツールチップを更新する
+     *
+     * @details ニューラル変換が有効かつチェックされている時のみ入力欄とラベルを有効にする
+     *          無効表示でもキーの値は保持し、保存や未保存変更の判定には触れない
+     *          UI状態の読み取り専用でdirtyには触れない
+     */
+    void updateCandidatePinHotkeysUi();
     /** @brief ディスク状態とダウンロード状態からモデル管理ダイアログのボタンを復元する */
     void refreshZenzaiDialogButtonStates();
     /** @brief ダイアログ用のダウンロード済みモデル検査結果をディスクから再作成する */
