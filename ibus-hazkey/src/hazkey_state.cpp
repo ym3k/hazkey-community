@@ -9,10 +9,12 @@
 #include <functional>
 #include <stdexcept>
 #include <utility>
+#include "candidate_annotation.h"
 #include "composing_cursor_view.h"
 #include "hazkey_frontend_hooks.h"
 #include "hazkey_candidate_selection.h"
 #include "hazkey_utf8.h"
+#include "jis_kana_key.h"
 #include "keypad_input.h"
 #include "live_convert_mode.h"
 #include "surrounding_text_snapshot.h"
@@ -193,6 +195,18 @@ guint keyvalFromHotkeyToken(const std::string& token) {
     return ibus_keyval_from_name(token.c_str());
 }
 
+/**
+ * @brief 固定中の表記として強調する文字数を返す
+ * @param text 表示するプレエディット文字列
+ * @param pinnedText 先頭に固定している表記 (固定が無い場合は空)
+ * @return textの先頭がpinnedTextと一致する場合はその文字数、一致しない場合は0
+ */
+glong pinnedCharLength(const std::string& text, const std::string& pinnedText) {
+    return text.starts_with(pinnedText)
+               ? g_utf8_strlen(pinnedText.c_str(), -1)
+               : 0;
+}
+
 }  // namespace
 
 bool isLoneShiftModifierState(guint state) {
@@ -212,6 +226,7 @@ HazkeyState::HazkeyState(std::shared_ptr<HazkeyUi> ui,
     // サーバプロファイル取得後に、loadServerProfile()が上書きする
     liveConvertHotkey_ = parseHotkey("", "Control+Shift+L");
     acceptPredictionHotkey_ = parseHotkey("", "F5");
+    unpinCandidateHotkey_ = parseHotkey("", "Shift+F5");
     zenzaiToggleHotkey_ = parseHotkey("", "Control+Alt+Z");
     deleteLearningHotkey_ = parseHotkey("", "Control+D");
     kanaCycleHotkey_ = parseHotkey("", "Muhenkan");
@@ -239,10 +254,13 @@ void HazkeyState::postUi(std::function<void(HazkeyUi&)> fn) {
     auto ui = ui_;
     auto state = shared_from_this();
     const uint64_t operationEpoch = operationEpoch_;
+    const uint64_t focusEpoch = operationFocusEpoch_;
     hazkey::frontend::postToMainLoop(
-        [state, ui, operationEpoch, fn = std::move(fn)]() mutable {
-            if (ui && operationEpoch ==
-                          state->contentEpoch_.load(std::memory_order_acquire)) {
+        [state, ui, operationEpoch, focusEpoch, fn = std::move(fn)]() mutable {
+            if (ui &&
+                operationEpoch ==
+                    state->contentEpoch_.load(std::memory_order_acquire) &&
+                focusEpoch == state->focusEpoch()) {
                 fn(*ui);
             }
         });
@@ -264,8 +282,10 @@ HazkeyState::IngressSnapshot HazkeyState::ingressSnapshot() const {
     snapshot.liveConvert = liveConvertHotkey_;
     snapshot.zenzaiToggle = zenzaiToggleHotkey_;
     snapshot.acceptPrediction = acceptPredictionHotkey_;
+    snapshot.unpinCandidate = unpinCandidateHotkey_;
     snapshot.deleteLearning = deleteLearningHotkey_;
     snapshot.kanaCycle = kanaCycleHotkey_;
+    snapshot.fullwidthDirect = fullwidthDirectHotkey_;
     snapshot.undoCommit = undoCommitHotkey_;
     snapshot.hasPendingUndo = lastCommit_.has_value();
     snapshot.keypadInputMode = keypadInputMode_;
@@ -486,7 +506,6 @@ gboolean HazkeyState::processKeyEvent(
         throw std::runtime_error("injected key-event failure");
     }
 #endif
-    (void)keycode;
     if (discardIfSecureInput()) {
         return FALSE;
     }
@@ -549,6 +568,20 @@ gboolean HazkeyState::processKeyEvent(
     if (hotkeyMatches(keyval, state, zenzaiToggleHotkey_)) {
         clearLastCommitWindow();
         handleZenzaiToggle();
+        return TRUE;
+    }
+    if (hotkeyMatches(keyval, state, fullwidthDirectHotkey_)) {
+        // 組成と候補には触れずに入力モードのみを切り替え、表示を更新する
+        clearLastCommitWindow();
+        server_.toggleFullwidthDirect();
+        if (discardIfSecureInput()) {
+            return FALSE;
+        }
+        updateInputModeProperty();
+        updateAuxiliaryText();
+        if (outcome != nullptr) {
+            outcome->consumeUntilRelease = true;
+        }
         return TRUE;
     }
 
@@ -643,10 +676,28 @@ gboolean HazkeyState::processKeyEvent(
     }
 
     gboolean handled = FALSE;
+    const bool pinKey = hotkeyMatches(keyval, state, acceptPredictionHotkey_);
+    const bool unpinKey = hotkeyMatches(keyval, state, unpinCandidateHotkey_);
     if (listVisible_ && cursorIndex_ >= 0) {
         // フォーカス済み候補リストは学習データ削除に必要なモディファイア組み合わせを持つ
         // 下のフィルタより先に振り分ける
-        handled = candidateKeyEvent(keyval, state);
+        handled = candidateKeyEvent(keyval, keycode, state);
+        if (outcome != nullptr) {
+            outcome->consumeUntilRelease = handled && (pinKey || unpinKey);
+        }
+    } else if (!composingText.empty() && (pinKey || unpinKey)) {
+        // 両方に同じキーを割り当てた場合は固定を優先する
+        if (pinKey) {
+            // 候補を選択していない時は、表示中のライブ変換の結果を固定する (固定中は後ろへ延ばす)
+            flushPendingRefresh();
+            handlePinCandidate(livePreeditIndex_);
+        } else {
+            handleUnpin();
+        }
+        handled = TRUE;
+        if (outcome != nullptr) {
+            outcome->consumeUntilRelease = true;
+        }
     } else if (!composingText.empty() &&
                hotkeyMatches(keyval, state, kanaCycleHotkey_)) {
         // カナ種切替キーは、[Alt] + [数字]・[Ctrl] + [U]等・[F6]〜[F10]等の固定キーへ割り当てた場合も優先する
@@ -669,7 +720,7 @@ gboolean HazkeyState::processKeyEvent(
     } else if (!composingText.empty() && isCtrlBackSpaceAlias(keyval, state)) {
         // [Ctrl] + [H] / [Ctrl] + [BackSpace]は[BackSpace]と同じく、カーソルの左の1文字を削除する
         // 下のモディファイア透過より先に扱わないと、アプリケーションへ転送される
-        handled = preeditKeyEvent(IBUS_KEY_BackSpace, 0);
+        handled = preeditKeyEvent(IBUS_KEY_BackSpace, 0, 0);
     } else if ((state & (IBUS_CONTROL_MASK | IBUS_MOD1_MASK |
                          IBUS_SUPER_MASK | IBUS_HYPER_MASK | IBUS_META_MASK |
                          IBUS_MOD4_MASK)) != 0) {
@@ -680,7 +731,7 @@ gboolean HazkeyState::processKeyEvent(
         }
         return FALSE;
     } else if (!composingText.empty()) {
-        handled = preeditKeyEvent(keyval, state);
+        handled = preeditKeyEvent(keyval, keycode, state);
     } else {
         if (isModifierKeyval(keyval)) {
             // [Ctrl]や[Alt]等の純修飾キー単独押下では取消窓と持ち越し文脈を維持する
@@ -703,7 +754,7 @@ gboolean HazkeyState::processKeyEvent(
             }
             return TRUE;
         }
-        handled = noPreeditKeyEvent(keyval, state);
+        handled = noPreeditKeyEvent(keyval, keycode, state);
     }
 
     if (handled) {
@@ -730,7 +781,7 @@ bool HazkeyState::shouldGateFirstInput(
            !hasSurroundingText;
 }
 
-void HazkeyState::resumeGatedInput(guint keyval, guint state,
+void HazkeyState::resumeGatedInput(guint keyval, guint keycode, guint state,
                                    bool surroundingArrived) {
     if (discardIfSecureInput()) {
         return;
@@ -738,7 +789,7 @@ void HazkeyState::resumeGatedInput(guint keyval, guint state,
     if (!surroundingArrived) {
         surroundingFreeze_.resolve("", 0, 0, "", undoMirrorSnapshot());
     }
-    if (noPreeditKeyEvent(keyval, state)) {
+    if (noPreeditKeyEvent(keyval, keycode, state)) {
         updateAuxiliaryText();
     }
 }
@@ -795,7 +846,8 @@ gboolean HazkeyState::resumeGatedUndo(
     return FALSE;
 }
 
-gboolean HazkeyState::noPreeditKeyEvent(guint keyval, guint state) {
+gboolean HazkeyState::noPreeditKeyEvent(guint keyval, guint keycode,
+                                        guint state) {
     if (discardIfSecureInput()) {
         return FALSE;
     }
@@ -865,7 +917,10 @@ gboolean HazkeyState::noPreeditKeyEvent(guint keyval, guint state) {
         if (discardIfSecureInput()) {
             return FALSE;
         }
-        server_.inputChar(utf8FromKeyval(keyval));
+        server_.inputChar(
+            utf8FromKeyval(keyval), /*bypassKeymap=*/false,
+            hazkey::frontend::jisKanaKeyFor(
+                keyval, keycode, (state & IBUS_SHIFT_MASK) != 0));
         if (discardIfSecureInput()) {
             return FALSE;
         }
@@ -883,7 +938,8 @@ gboolean HazkeyState::noPreeditKeyEvent(guint keyval, guint state) {
     return FALSE;
 }
 
-gboolean HazkeyState::preeditKeyEvent(guint keyval, guint state) {
+gboolean HazkeyState::preeditKeyEvent(guint keyval, guint keycode,
+                                      guint state) {
     if (discardIfSecureInput()) {
         return FALSE;
     }
@@ -943,7 +999,7 @@ gboolean HazkeyState::preeditKeyEvent(guint keyval, guint state) {
             if (discardIfSecureInput()) {
                 return FALSE;
             }
-            showPreeditCandidateList();
+            refreshAfterComposingEdit();
             return TRUE;
         case IBUS_KEY_Delete:
             if (discardIfSecureInput()) {
@@ -953,7 +1009,7 @@ gboolean HazkeyState::preeditKeyEvent(guint keyval, guint state) {
             if (discardIfSecureInput()) {
                 return FALSE;
             }
-            showPreeditCandidateList();
+            refreshAfterComposingEdit();
             return TRUE;
         case IBUS_KEY_F6:
         case IBUS_KEY_F7:
@@ -1081,7 +1137,10 @@ gboolean HazkeyState::preeditKeyEvent(guint keyval, guint state) {
             // 半角・全角のテンキー入力は、メインキー向けのキーマップを通さずにその文字を入れる
             server_.inputChar(*keypadText, /*bypassKeymap=*/true);
         } else {
-            server_.inputChar(utf8FromKeyval(keyval));
+            server_.inputChar(
+                utf8FromKeyval(keyval), /*bypassKeymap=*/false,
+                hazkey::frontend::jisKanaKeyFor(
+                    keyval, keycode, (state & IBUS_SHIFT_MASK) != 0));
         }
         if (discardIfSecureInput()) {
             return FALSE;
@@ -1092,7 +1151,8 @@ gboolean HazkeyState::preeditKeyEvent(guint keyval, guint state) {
     return FALSE;
 }
 
-gboolean HazkeyState::candidateKeyEvent(guint keyval, guint state) {
+gboolean HazkeyState::candidateKeyEvent(guint keyval, guint keycode,
+                                        guint state) {
     if (discardIfSecureInput()) {
         return FALSE;
     }
@@ -1106,21 +1166,17 @@ gboolean HazkeyState::candidateKeyEvent(guint keyval, guint state) {
         return TRUE;
     }
 
-    // フォーカス済みsuggestモード候補だけを受理する
-    // [Return]と違い、組成を保ったままサーバから更新する
-    if (currentListIsSuggest_ && hotkeyMatches(keyval, state, acceptPredictionHotkey_)) {
-        if (discardIfSecureInput()) {
-            return FALSE;
-        }
-        server_.acceptPrediction(cursorIndex_);
-        if (discardIfSecureInput()) {
-            return FALSE;
-        }
-        showPreeditCandidateList();
+    if (hotkeyMatches(keyval, state, acceptPredictionHotkey_)) {
+        handlePinCandidate(cursorIndex_);
         return TRUE;
     }
 
-    // カナ種切替は、学習データ削除キーと予測候補受入キーの後、[Ctrl] / [Alt]の透過より先に判定する
+    if (hotkeyMatches(keyval, state, unpinCandidateHotkey_)) {
+        handleUnpin();
+        return TRUE;
+    }
+
+    // カナ種切替は、学習データ削除キーと候補の固定・解除キーの後、[Ctrl] / [Alt]の透過より先に判定する
     if (hotkeyMatches(keyval, state, kanaCycleHotkey_)) {
         directCharactorConversion(ConversionMode::KanaCycle);
         return TRUE;
@@ -1227,7 +1283,19 @@ gboolean HazkeyState::candidateKeyEvent(guint keyval, guint state) {
         }
         return FALSE;
     }
-    if (const auto localIndex = candidateDigitIndex(keyval, state)) {
+    // メインキーの数字段でかなを入力する設定では、候補の番号として扱わない (テンキーと直接入力は対象外)
+    // 「JIS Kana」が有効なら、設定がOFFでも[Shift] + [0]は「を」を入力する
+    const bool isDigitRow = keyval >= IBUS_KEY_0 && keyval <= IBUS_KEY_9;
+    const bool digitRowTypesKana =
+        isDigitRow &&
+        (kanaDigitRowInput_ ||
+         (jisKanaKeymapEnabled_ &&
+          hazkey::frontend::jisKanaKeyFor(keyval, keycode, shift) ==
+              hazkey::commands::InputChar::JIS_KANA_KEY_WO)) &&
+        !server_.currentInputModeIsDirect();
+    if (const auto localIndex = digitRowTypesKana
+                                    ? std::nullopt
+                                    : candidateDigitIndex(keyval, state)) {
         const int globalIndex = pageLocalToGlobalIndex(
             pageSize_, static_cast<int>(candidates_.size()), cursorIndex_,
             *localIndex);
@@ -1241,7 +1309,7 @@ gboolean HazkeyState::candidateKeyEvent(guint keyval, guint state) {
         }
         return TRUE;
     }
-    if (keyval >= IBUS_KEY_0 && keyval <= IBUS_KEY_9) {
+    if (isDigitRow && !digitRowTypesKana) {
         // [Shift] / [AltGr]系モディファイア付きで数字が届く配列 (AZERTY等) は従来どおり選択して確定する
         // Fcitx 5の正規化後のdefaultSelectionKeys一致と同じ扱い
         const int localIndex =
@@ -1266,38 +1334,35 @@ gboolean HazkeyState::candidateKeyEvent(guint keyval, guint state) {
             hazkey::frontend::keypadCharForMode(keyval, keypadInputMode_);
         if (!keypadText.has_value()) {
             // 素通しは、選択中の候補 (と残りの読み) を確定してから、半角の文字を確定する
-            flushPendingRefresh();
-            if (discardIfSecureInput()) {
+            const auto committed = commitPreeditBeforeInput();
+            if (!committed.has_value()) {
                 return FALSE;
             }
-            const std::string committed = preeditText_;
-            commitPreedit();
-            commitKeypadHalfwidthChar(keyval, committed);
+            commitKeypadHalfwidthChar(keyval, *committed);
             return TRUE;
         }
     }
     if (keypadText.has_value() || isInputableKey(keyval)) {
-        // 保留リフレッシュは取り込みと確定の前に解決する
-        // 解決しないと確定テキストと周囲テキストの更新が遅れる
-        flushPendingRefresh();
-        if (discardIfSecureInput()) {
+        const auto committed = commitPreeditBeforeInput();
+        if (!committed.has_value()) {
             return FALSE;
         }
-        const std::string committed = preeditText_;
-        commitPreedit();
         // 確定直後のライブの周囲テキストは更新が遅れ、確定したpreeditを含んだままになる
         // resetState()が解除する前の固定内容を戻し、確定文字を積み重ねる
         const auto carriedFreeze = surroundingFreeze_;
         resetState();
         surroundingFreeze_ = carriedFreeze;
-        updateSurroundingText(committed);
+        updateSurroundingText(*committed);
         if (discardIfSecureInput()) {
             return FALSE;
         }
         if (keypadText.has_value()) {
             server_.inputChar(*keypadText, /*bypassKeymap=*/true);
         } else {
-            server_.inputChar(utf8FromKeyval(keyval));
+            server_.inputChar(
+                utf8FromKeyval(keyval), /*bypassKeymap=*/false,
+                hazkey::frontend::jisKanaKeyFor(
+                    keyval, keycode, (state & IBUS_SHIFT_MASK) != 0));
         }
         if (discardIfSecureInput()) {
             return FALSE;
@@ -1306,6 +1371,34 @@ gboolean HazkeyState::candidateKeyEvent(guint keyval, guint state) {
         return TRUE;
     }
     return FALSE;
+}
+
+std::optional<std::string> HazkeyState::commitPreeditBeforeInput() {
+    // 保留リフレッシュは確定の前に解決する
+    // 解決しないと確定テキストと周囲テキストの更新が遅れる
+    flushPendingRefresh();
+    if (discardIfSecureInput()) {
+        return std::nullopt;
+    }
+    const std::string committed = preeditText_;
+    // 通常変換の候補が表示のとおりに選ばれている時のみ、サーバへ候補の確定を知らせて学習させる
+    // 全確定で保留された学習は、続くnewComposingText()で確定する
+    if (!currentListIsSuggest_ && !isDirectConversionMode_ &&
+        cursorIndex_ >= 0 &&
+        cursorIndex_ < static_cast<int>(candidates_.size())) {
+        const auto& selected = candidates_[cursorIndex_];
+        if (committed ==
+            makeValidUtf8(selected.text + selected.subHiragana)) {
+            // 失敗しても再送せず、表示中の文字列はそのままアプリへ送る
+            server_.commitComposition(hazkey::commands::COMMIT_CANDIDATE,
+                                      cursorIndex_, selected.text);
+            if (discardIfSecureInput()) {
+                return std::nullopt;
+            }
+        }
+    }
+    commitPreedit();
+    return committed;
 }
 
 void HazkeyState::commitKeypadHalfwidthChar(guint keyval,
@@ -1324,6 +1417,8 @@ void HazkeyState::commitKeypadHalfwidthChar(guint keyval,
 void HazkeyState::loadServerProfile() {
     cachedRightContext_ = false;
     candidateDigitKeyMovesCursor_ = false;
+    kanaDigitRowInput_ = false;
+    jisKanaKeymapEnabled_ = false;
     keypadInputMode_ = hazkey::config::Profile::KEYPAD_INPUT_PASSTHROUGH;
     const auto configOpt = server_.getServerConfig();
     if (!configOpt.has_value() || configOpt->profiles_size() == 0) {
@@ -1331,6 +1426,9 @@ void HazkeyState::loadServerProfile() {
     }
     const auto& profile = configOpt->profiles(0);
     keypadInputMode_ = hazkey::frontend::normalizeKeypadInputMode(profile);
+    kanaDigitRowInput_ = hazkey::frontend::kanaDigitRowInputEnabled(profile);
+    jisKanaKeymapEnabled_ =
+        hazkey::frontend::jisKanaKeymapEnabled(profile);
     candidateDigitKeyMovesCursor_ =
         profile.has_candidate_digit_key_action() &&
         profile.candidate_digit_key_action() ==
@@ -1339,6 +1437,13 @@ void HazkeyState::loadServerProfile() {
         parseHotkey(profile.auto_convert_hotkey(), "Control+Shift+L");
     acceptPredictionHotkey_ =
         parseHotkey(profile.accept_prediction_hotkey(), "F5");
+    // 解除キーは、フィールドが無い場合 (旧サーバ) に既定値を使い、空文字列の場合は無効にする
+    unpinCandidateHotkey_ =
+        profile.has_unpin_candidate_hotkey()
+            ? (profile.unpin_candidate_hotkey().empty()
+                   ? HotkeySpec{}
+                   : parseHotkey(profile.unpin_candidate_hotkey(), "Shift+F5"))
+            : parseHotkey("", "Shift+F5");
     zenzaiToggleHotkey_ =
         parseHotkey(profile.zenzai_toggle_hotkey(), "Control+Alt+Z");
     deleteLearningHotkey_ =
@@ -1349,7 +1454,12 @@ void HazkeyState::loadServerProfile() {
                                   ? HotkeySpec{}
                                   : parseHotkey(profile.kana_cycle_hotkey(), "Muhenkan"))
                            : parseHotkey("", "Muhenkan");
-    // 確定取消キーも同様に、フィールド欠落時は既定値を使い、空文字列は無効として扱う
+    // 全角の直接入力の切替キーは、空文字列の場合と、切替に対応しない旧サーバ (フィールドが無い) の場合は無効にする
+    fullwidthDirectHotkey_ =
+        profile.fullwidth_direct_hotkey().empty()
+            ? HotkeySpec{}
+            : parseHotkey(profile.fullwidth_direct_hotkey(), "Shift+Muhenkan");
+    // 確定取消キーは、フィールド欠落時は既定値を使い、空文字列は無効として扱う
     undoCommitHotkey_ =
         profile.has_undo_commit_hotkey()
             ? (profile.undo_commit_hotkey().empty()
@@ -1440,10 +1550,65 @@ void HazkeyState::handleLiveConvertToggle() {
             : tr("Live conversion enabled"));
 }
 
+void HazkeyState::handlePinCandidate(int candidateIndex) {
+    using Result = hazkey::commands::AcceptPredictionResult;
+    if (discardIfSecureInput()) {
+        return;
+    }
+    if (candidateIndex < 0) {
+        showTransientHint(tr("No conversion result to pin is displayed"));
+        return;
+    }
+    const auto outcome = server_.acceptPrediction(candidateIndex);
+    if (discardIfSecureInput()) {
+        return;
+    }
+    switch (outcome) {
+        case Result::PINNED:
+            isClauseBoundaryAdjusting_ = false;
+            showPreeditCandidateList();
+            break;
+        case Result::NEURAL_CONVERSION_DISABLED:
+            showTransientHint(tr(
+                "Candidates cannot be pinned while neural conversion is disabled"));
+            break;
+        default:
+            showTransientHint(tr("This candidate cannot be pinned"));
+            break;
+    }
+}
+
+void HazkeyState::handleUnpin() {
+    if (discardIfSecureInput()) {
+        return;
+    }
+    const std::string pinnedText =
+        server_.getComposingHiraganaWithCursor().pinnedText;
+    if (discardIfSecureInput() || pinnedText.empty()) {
+        return;
+    }
+    cancelPendingRefresh();
+    server_.unpinCandidate();
+    if (discardIfSecureInput()) {
+        return;
+    }
+    if (isClauseBoundaryAdjusting_) {
+        // [Esc]で入力中の表示へ戻る場合と同じく、境界に置いたカーソルを末尾へ戻す
+        server_.moveCursor(1024);
+        if (discardIfSecureInput()) {
+            return;
+        }
+        isClauseBoundaryAdjusting_ = false;
+    }
+    // 途中にカーソルがある一時停止表示は保たれる
+    showPreeditCandidateList();
+}
+
 void HazkeyState::handleZenzaiToggle() {
     if (discardIfSecureInput()) {
         return;
     }
+    const bool wasPinned = pinned_;
     const auto enabled = server_.toggleZenzai();
     if (discardIfSecureInput()) {
         return;
@@ -1455,6 +1620,12 @@ void HazkeyState::handleZenzaiToggle() {
     // 永続プロパティに加え、新状態を一時的なauxヒントで表示する
     // (ibus-rimeのstatus_hint方式)
     updateZenzaiProperty(enabled.value());
+    if (wasPinned && !(listVisible_ && cursorIndex_ >= 0) &&
+        !isDirectConversionMode_) {
+        // 切り替えると固定が外れるため、固定中の表示を作り直す (候補の選択と直接変換の結果は保つ)
+        cancelPendingRefresh();
+        showPreeditCandidateList();
+    }
     showTransientHint(tr(enabled.value() ? "Neural conversion enabled" : "Neural conversion disabled"));
 }
 
@@ -1673,6 +1844,7 @@ void HazkeyState::showPausedRawPreedit(
     validParts.after = makeValidUtf8(validParts.after);
     const std::string text = hazkey::frontend::composingTextOf(validParts);
     preeditText_ = text;
+    shownReading_ = text;
     isDirectConversionMode_ = false;
     // 画面上にlive_textがないため、[Return]は見えない候補ではなく生かなを確定する
     livePreeditIndex_ = -1;
@@ -1750,6 +1922,12 @@ void HazkeyState::refreshAfterComposingEdit() {
     if (discardIfSecureInput()) {
         return;
     }
+    if (hazkey::frontend::composingTextOf(parts).empty()) {
+        // 全て削除した場合は直ちに初期化し、消した文字の表示や保留を残さない
+        cancelPendingRefresh();
+        showPreeditCandidateList();
+        return;
+    }
     if (!hazkey::frontend::cursorAtEnd(parts)) {
         cancelPendingRefresh();
         showPausedRawPreedit(parts);
@@ -1757,6 +1935,27 @@ void HazkeyState::refreshAfterComposingEdit() {
     }
     // 表示専用リフレッシュは間引く (scheduleCandidateRefresh()参照)
     scheduleCandidateRefresh(/*isSuggest=*/true);
+    if (refreshCoalescer_.hasPending()) {
+        showProvisionalPreedit(parts);
+    }
+}
+
+void HazkeyState::showProvisionalPreedit(
+    const hazkey::frontend::ComposingTextWithCursor& parts) {
+    const std::string reading = hazkey::frontend::composingTextOf(parts);
+    livePreeditIndex_ = -1;
+    // 直接変換の表示を終えないと、次の入力で表示中の文字列を直接変換の結果として確定してしまう
+    isDirectConversionMode_ = false;
+    const auto provisional = hazkey::frontend::provisionalPreedit(
+        preeditText_, shownReading_, reading);
+    if (!provisional.has_value()) {
+        return;
+    }
+    preeditText_ = *provisional;
+    shownReading_ = reading;
+    const glong charLen = g_utf8_strlen(preeditText_.c_str(), -1);
+    setPreeditUnderline(preeditText_, 0, charLen, static_cast<guint>(charLen),
+                        pinnedCharLength(preeditText_, parts.pinnedText));
 }
 
 bool HazkeyState::applyCandidateResponse(
@@ -1766,14 +1965,26 @@ bool HazkeyState::applyCandidateResponse(
     if (discardIfSecureInput()) {
         return false;
     }
+    // 固定中の表記は、候補一覧の行表示とプレエディットの強調に使用する
+    // 候補の作成途中で破棄しないよう、候補の取り込み前に取得する
+    const auto parts = server_.getComposingHiraganaWithCursor();
+    if (discardIfSecureInput()) {
+        return false;
+    }
+    const std::string& currentPinnedText = parts.pinnedText;
+    shownReading_ = hazkey::frontend::composingTextOf(parts);
     currentListIsSuggest_ = isSuggest;
     // 組成を表示し直すため、直接変換の表示を終える
     // 終えないと、[BackSpace]等の後の入力が、表示中の変換結果を直接変換の結果として確定してしまう
     isDirectConversionMode_ = false;
+    // カーソルの移動のみでは世代を進めない (描画の反映前に続けたクリックも、同じ候補を指すため有効にする)
+    ++lookupGeneration_;
     candidates_.clear();
     for (const auto& c : response.candidates()) {
         HazkeyCandidate cand;
         cand.text = makeValidUtf8(c.text());
+        cand.displayText =
+            hazkey::frontend::candidateDisplayText(cand.text, currentPinnedText);
         cand.subHiragana = makeValidUtf8(c.sub_hiragana());
         cand.hasLearningEntry = c.has_learning_entry();
         cand.isTypoCorrection = c.is_typo_correction();
@@ -1795,6 +2006,7 @@ bool HazkeyState::applyCandidateResponse(
     }
 
     std::string display;
+    std::string pinnedText;
     // livePreeditIndex_は、このlive_textがユーザに見えていることを表す
     // レスポンスがindexを持つことを表すわけではない
     // [Return]はその候補を確定するため、実際にlive_textを表示する分岐だけで設定する
@@ -1804,6 +2016,7 @@ bool HazkeyState::applyCandidateResponse(
         !response.live_text().empty()) {
         display = response.live_text();
         livePreeditIndex_ = response.live_text_index();
+        pinnedText = currentPinnedText;
     } else if (fallback.has_value()) {
         display = *fallback;
     } else {
@@ -1823,7 +2036,8 @@ bool HazkeyState::applyCandidateResponse(
         (!isSuggest && isClauseBoundaryAdjusting_)
             ? 0u
             : static_cast<guint>(std::max<glong>(0, charLen));
-    setPreeditUnderline(display, 0, charLen, cursorChar);
+    setPreeditUnderline(display, 0, charLen, cursorChar,
+                        pinnedCharLength(display, pinnedText));
 
     if (hasCandidates) {
         pageSize_ = clampCandidatePageSize(rawPageSize);
@@ -1858,15 +2072,15 @@ void HazkeyState::showPreeditCandidateList(bool focusFirstCandidate) {
 /// 候補リフレッシュの間引き
 //
 // fcitx5-hazkeyのHazkeyState::scheduleCandidateRefresh() / firePendingCandidateRefresh()の写し
-// 純粋な立ち上がりエッジと最新優先の立ち下がりデバウンス方針は、hazkey-frontend-common/candidate_refresh_coalescer.hを参照
+// 先頭の即時実行と、後続を最新の1回にまとめる方針は、hazkey-frontend-common/candidate_refresh_coalescer.hを参照
 //
 // フロントエンド固有なのはタイマ適合層だけ、Fcitx 5はイベントループ上のEventSourceTimeを使用して、IBusは共有SerialTaskExecutorに遅延タスクを積む
 // executorを使うことで間引き状態を全て単一ワーカースレッド上に保つ
 // これにより、スレッドをまたぐタイマ寿命の危険 (生の`this`を捕捉するGLibタイムアウトソース) を除く
 //
-// 間引きはinputCharによる状態変更に続く表示専用リフレッシュだけに適用する
-// 対象は3か所の入力可能キー処理で、Fcitx 5と完全に同じ
-// 候補移動、ページング、文節境界調整、確定、[BackSpace] / [Delete]、リセットは同期のまま
+// 間引きはinputChar・deleteLeft・deleteRightによる状態変更に続く表示専用リフレッシュのみに適用する
+// 対象は入力可能キーと[BackSpace] / [Delete]の処理である
+// 候補移動、ページング、文節境界調整、確定、リセットは同期のまま
 //
 // 以下のメソッドは全て単一ワーカースレッド上で実行するため、ロックは不要
 void HazkeyState::scheduleCandidateRefresh(bool isSuggest) {
@@ -1891,14 +2105,8 @@ void HazkeyState::scheduleCandidateRefresh(bool isSuggest) {
 
     if (refreshCoalescer_.shouldSchedule(
             nowUsec, hazkey::frontend::kCandidateRefreshCoalesceUsec)) {
-        // 最新優先では、新規予約の前に直前の遅延タスクを取り消す
-        // 新しい要求が期限を保持する
-        // バーストは打鍵ごとの発火ではなく、1回の立ち下がり実行に畳み込む
+        // 保留中の後続要求では予約し直さず、予約済みの1回にまとめる
         // 遅延はcoalescer自身の期限から導き、投入遅延で静寂期間を縮めない
-        if (refreshToken_ != hazkey::frontend::SerialTaskExecutor::kInvalidToken) {
-            executor_->cancel(refreshToken_);
-            refreshToken_ = hazkey::frontend::SerialTaskExecutor::kInvalidToken;
-        }
         const uint64_t deadline = refreshCoalescer_.pendingDeadlineUsec();
         const uint64_t delayUsec = deadline > nowUsec ? deadline - nowUsec : 0;
         auto self = shared_from_this();
@@ -1966,7 +2174,7 @@ void HazkeyState::cancelPendingRefresh() {
 }
 
 // 保留の間引きリフレッシュを捨てずに即時実行する
-// preeditText_を消費する呼び出し側 ([Return]確定、フォーカスアウト確定、直接変換) が最後に同期リフレッシュした古い値ではなく、最新サーバ状態へ作用するため
+// preeditText_を使用する処理 ([Return]確定、直接変換) を、古い表示ではなく最新のサーバ状態に対して実行するためである
 //
 // これがないと、間引き窓内に遅延した打鍵が確定テキストから抜け落ちる
 // 例: [A] [I] [U] [E] [O]の直後に[Return]を押すと、立ち上がりエッジの先頭1文字だけが確定される
@@ -1992,7 +2200,7 @@ void HazkeyState::showNonPredictCandidateList() {
     if (discardIfSecureInput()) {
         return;
     }
-    // 保留中の遅延suggestリフレッシュが後から発火し、非予測リストを上書きしてはならない
+    // 保留中の遅延suggestリフレッシュが後から実行され、非予測リストを上書きしてはならない
     // coalescer自身の保留リフレッシュ実行中は除く
     // その場合は正当に非予測となることがある
     if (!executingPendingRefresh_) {
@@ -2252,8 +2460,8 @@ void HazkeyState::completeCandidate(int globalIndex) {
 void HazkeyState::pushLookupTable() {
     // 候補テーブルは単純なスナップショットからメインループ上だけで構築して送出する
     // ワーカーがIBusLookupTableを所有することはない
-    // generationにより、後続のクリックを厳密にこの描画へ対応付けられる
-    const uint64_t generation = ++lookupGeneration_;
+    // generationにより、後続のクリックをこの候補の内容へ対応付けられる
+    const uint64_t generation = lookupGeneration_;
     if (pageSize_ <= 0 || candidates_.empty()) {
         postUi([generation](HazkeyUi& ui) {
             ui.hideLookupTable(static_cast<int>(generation));
@@ -2263,7 +2471,7 @@ void HazkeyState::pushLookupTable() {
     std::vector<LookupCandidate> texts;
     texts.reserve(candidates_.size());
     for (const auto& c : candidates_) {
-        texts.push_back(LookupCandidate{c.text, c.isTypoCorrection});
+        texts.push_back(LookupCandidate{c.displayText, c.isTypoCorrection});
     }
     const int pageSize = pageSize_;
     const int cursorIndex = cursorIndex_;
@@ -2282,7 +2490,7 @@ void HazkeyState::clearLookupTable() {
 }
 
 void HazkeyState::resetUiKeepPendingCommit() {
-    // このリセット後に保留中の間引きリフレッシュを発火させてはならない
+    // このリセット後に保留中の間引きリフレッシュを実行してはならない
     // フォーカスアウト、disable、enableの経路にも当てはまる
     // Fcitx 5のHazkeyState::reset()に合わせて明示的に取り消す
     cancelPendingRefresh();
@@ -2295,7 +2503,9 @@ void HazkeyState::resetUiKeepPendingCommit() {
     cursorIndex_ = -1;
     listVisible_ = false;
     currentListIsSuggest_ = false;
+    pinned_ = false;
     preeditText_.clear();
+    shownReading_.clear();
     // 確定直後のアプリの周辺テキストは確定を反映しておらず、Kateでは組成中のpreedit混入済みの値のままのことがある
     // 固定内容 (確定文字を含む) を次の組成へ持ち越し、アプリが周辺テキストを報告し直したらライブ値を使う
     surroundingFreeze_.finish(
@@ -2333,6 +2543,7 @@ void HazkeyState::resetState() {
     unconfirmedUndoWindow_.reset();
     resetUiKeepPendingCommit();
     server_.newComposingText();
+    refreshInputModeProperty();
 }
 
 bool HazkeyState::surroundingAvailableForUndo() const {
@@ -2358,6 +2569,8 @@ void HazkeyState::finishFullCommit(
     commitText(outText);
     surroundingFreeze_.appendCommitted(outText);
     resetUiKeepPendingCommit();
+    // 全体の確定でサーバはかなへ戻る
+    refreshInputModeProperty();
     clearLastCommitWindow();
     if (!secureInputActive() && preLiveAvailable &&
         preLiveCursor == preLiveAnchor && preUndoBase) {
@@ -2459,7 +2672,9 @@ void HazkeyState::discardRestoredCompositionWithoutUi() {
     cursorIndex_ = -1;
     listVisible_ = false;
     currentListIsSuggest_ = false;
+    pinned_ = false;
     preeditText_.clear();
+    shownReading_.clear();
     surroundingFreeze_.release();
     clearLastCommitWindow();
     unconfirmedUndoId_ = 0;
@@ -2603,8 +2818,8 @@ bool HazkeyState::handleUndoLastCommit(
             static_cast<guint>(std::clamp<glong>(caretChars, 0, charLen)));
 
         const bool isNormalMode =
-            res->restored_input_mode() !=
-            hazkey::commands::CurrentInputModeInfo_InputMode_DIRECT;
+            res->restored_input_mode() ==
+            hazkey::commands::CurrentInputModeInfo_InputMode_NORMAL;
         updateInputModeProperty();
         if (liveConvertEnabled && isNormalMode &&
             hazkey::frontend::cursorAtEnd(parts)) {
@@ -2696,7 +2911,7 @@ void HazkeyState::hidePreedit() {
 
 void HazkeyState::commitPreedit() {
     // 遅延表示リフレッシュを先に解決する
-    // 解決しないと、フォーカスアウト、disable、確定時に最後に同期リフレッシュした古いpreeditを確定してしまう
+    // 解決しない場合、最後に同期リフレッシュした古いプレエディットを確定してしまう
     flushPendingRefresh();
     if (!preeditText_.empty()) {
         commitText(preeditText_);
@@ -2705,9 +2920,10 @@ void HazkeyState::commitPreedit() {
 }
 
 void HazkeyState::setPreeditUnderline(const std::string& text, glong startChar,
-                                      glong endChar, guint cursorChar) {
-    postUi([text, startChar, endChar, cursorChar](HazkeyUi& ui) {
-        ui.updatePreeditRange(text, startChar, endChar, cursorChar);
+                                      glong endChar, guint cursorChar,
+                                      glong pinnedLen) {
+    postUi([text, startChar, endChar, cursorChar, pinnedLen](HazkeyUi& ui) {
+        ui.updatePreeditRange(text, startChar, endChar, cursorChar, pinnedLen);
     });
 }
 
@@ -2746,7 +2962,7 @@ void HazkeyState::updateAuxiliaryText() {
     // それ以外は、組成があればサーバカーソル付きの生ひらがなを表示する
     // (fcitxのsetCandidateCursorAUX / setHiraganaAUX)
     //
-    // AuxDownは直接入力モードで"[Direct Input]"を表示する
+    // AuxDownは直接入力モードで"[Direct Input]"、全角の直接入力モードで"[Fullwidth Direct Input]"を表示する
     // 学習データ付きのフォーカス候補では"Deletable"を表示する
     // 組成中は"[Press Tab to Select]"を表示する (fcitxのsetAuxDownText)
     // 直接入力がヒントより優先するのは、fcitxのsetAuxDownText()が先に判定するとおり
@@ -2755,7 +2971,10 @@ void HazkeyState::updateAuxiliaryText() {
         cursorIndex_ < static_cast<int>(candidates_.size());
 
     std::string auxDown;
-    if (server_.currentInputModeIsDirect()) {
+    const auto inputMode = server_.currentInputMode();
+    if (inputMode == hazkey::commands::CurrentInputModeInfo::FULLWIDTH_DIRECT) {
+        auxDown = tr("[Fullwidth Direct Input]");
+    } else if (inputMode == hazkey::commands::CurrentInputModeInfo::DIRECT) {
         auxDown = tr("[Direct Input]");
     } else if (focused) {
         if (candidates_[static_cast<size_t>(cursorIndex_)].hasLearningEntry) {
@@ -2775,6 +2994,21 @@ void HazkeyState::updateAuxiliaryText() {
     // 最新イベントであるため先頭に置く
     if (!transientHintText_.empty()) {
         auxDown = joinAuxiliaryText(transientHintText_, auxDown);
+    }
+
+    // 固定中の表記は、補助テキストの表示設定に関わらず先頭に出す
+    std::string pinnedText;
+    if (focused || !preeditText_.empty()) {
+        // この読込はtransportがキャッシュする
+        pinnedText = server_.getComposingHiraganaWithCursor().pinnedText;
+        if (discardIfSecureInput()) {
+            return;
+        }
+    }
+    pinned_ = !pinnedText.empty();
+    if (pinned_) {
+        auxDown = joinAuxiliaryText(
+            "[" + std::string(tr("Pinned")) + ": " + pinnedText + "]", auxDown);
     }
 
     if (focused) {
@@ -2815,19 +3049,29 @@ void HazkeyState::registerProperties() {
     if (!serverProfileLoaded_) {
         loadServerProfile();
     }
-    const bool direct = server_.currentInputModeIsDirect();
+    const auto inputMode = server_.currentInputMode();
+    shownInputMode_ = inputMode;
     const bool zenzai = cachedZenzaiEnabled_;
     const bool liveConvert =
         cachedAutoConvertMode_ !=
         hazkey::config::Profile_AutoConvertMode_AUTO_CONVERT_DISABLED;
-    postUi([direct, zenzai, liveConvert](HazkeyUi& ui) {
-        ui.registerProperties(direct, zenzai, liveConvert);
+    postUi([inputMode, zenzai, liveConvert](HazkeyUi& ui) {
+        ui.registerProperties(inputMode, zenzai, liveConvert);
     });
 }
 
 void HazkeyState::updateInputModeProperty() {
-    const bool direct = server_.currentInputModeIsDirect();
-    postUi([direct](HazkeyUi& ui) { ui.updateInputModeProperty(direct); });
+    const auto inputMode = server_.currentInputMode();
+    shownInputMode_ = inputMode;
+    postUi([inputMode](HazkeyUi& ui) { ui.updateInputModeProperty(inputMode); });
+}
+
+void HazkeyState::refreshInputModeProperty() {
+    // かな表示中は問い合わせを省き、直接入力の表示中のみ戻りを反映する
+    if (shownInputMode_ !=
+        hazkey::commands::CurrentInputModeInfo_InputMode_NORMAL) {
+        updateInputModeProperty();
+    }
 }
 
 void HazkeyState::updateZenzaiProperty(bool enabled) {
@@ -2887,19 +3131,7 @@ void HazkeyState::focusIn() {
 }
 
 void HazkeyState::focusOut() {
-    if (unconfirmedUndoId_ != 0 &&
-        appliedUndoId_.load(std::memory_order_acquire) != unconfirmedUndoId_) {
-        // 確定取消がメインループで適用される前にフォーカス離脱したため、復元組成を確定せず破棄する
-        markSurroundingTextStale();
-        resetState();
-        return;
-    }
-    flushPendingRefresh();
-    if (!secureInputActive() && !preeditText_.empty()) {
-        commitPreedit();
-    }
-    markSurroundingTextStale();
-    resetState();
+    reset();
 }
 
 void HazkeyState::reset() {
@@ -2963,19 +3195,7 @@ void HazkeyState::enable() {
 }
 
 void HazkeyState::disable() {
-    if (unconfirmedUndoId_ != 0 &&
-        appliedUndoId_.load(std::memory_order_acquire) != unconfirmedUndoId_) {
-        // 確定取消がメインループで適用される前に無効化されたため、復元組成を確定せず破棄する
-        markSurroundingTextStale();
-        resetState();
-        return;
-    }
-    flushPendingRefresh();
-    if (!secureInputActive() && !preeditText_.empty()) {
-        commitPreedit();
-    }
-    markSurroundingTextStale();
-    resetState();
+    reset();
 }
 
 void HazkeyState::setCapabilities(guint caps) {
@@ -3126,7 +3346,7 @@ void HazkeyState::candidateClickedGlobal(int globalIndex, int generation) {
         return;
     }
 
-    // 未処理の表示リフレッシュが残る前に描画したリストへのクリックは、古い候補を確定して末尾入力を落とす
+    // 未処理の表示リフレッシュが残る前に描画したリストへのクリックは、古い候補を選択して末尾入力を落とす
     // 保留リフレッシュを解決してこの古いクリックは捨て、更新後リストを出して再度クリックしてもらう
     if (refreshCoalescer_.hasPending()) {
         flushPendingRefresh();
@@ -3139,8 +3359,11 @@ void HazkeyState::candidateClickedGlobal(int globalIndex, int generation) {
         globalIndex >= static_cast<int>(candidates_.size())) {
         return;
     }
+    // クリックは選択のみで、確定は[Enter]か続きの入力で行う
+    livePreeditIndex_ = -1;
     cursorIndex_ = globalIndex;
-    completeCandidate(globalIndex);
+    updateCandidateCursor();
+    updateAuxiliaryText();
 }
 
 bool HazkeyState::isInputableKey(guint keyval) {

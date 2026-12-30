@@ -94,6 +94,8 @@ const char* requestType(const hazkey::RequestEnvelope& request) {
         case hazkey::RequestEnvelope::kToggleZenzai: return "toggle_zenzai";
         case hazkey::RequestEnvelope::kCommitComposition: return "commit_composition";
         case hazkey::RequestEnvelope::kUndoLastCommit: return "undo_last_commit";
+        case hazkey::RequestEnvelope::kUnpinCandidate: return "unpin_candidate";
+        case hazkey::RequestEnvelope::kToggleFullwidthDirect: return "toggle_fullwidth_direct";
         case hazkey::RequestEnvelope::kGetDefaultProfile: return "get_default_profile";
         case hazkey::RequestEnvelope::kGetLearningHistory: return "get_learning_history";
         case hazkey::RequestEnvelope::kDeleteLearningEntries: return "delete_learning_entries";
@@ -511,7 +513,7 @@ void HazkeyServerConnector::invalidateCache() {
     cachedComposingText_.clear();
     cachedCandidatesSuggest_.reset();
     cachedCandidatesFull_.reset();
-    cachedInputModeDirect_.reset();
+    cachedInputMode_.reset();
 }
 
 /**
@@ -729,7 +731,9 @@ HazkeyServerConnector::getComposingHiraganaWithCursor() {
         hazkey::frontend::makeValidUtf8(
             responseVal.text_with_cursor().oncursor()),
         hazkey::frontend::makeValidUtf8(
-            responseVal.text_with_cursor().aftercursor())};
+            responseVal.text_with_cursor().aftercursor()),
+        hazkey::frontend::makeValidUtf8(
+            responseVal.text_with_cursor().pinned_text())};
     return cachedHiraganaWithCursor_.value();
 }
 
@@ -738,7 +742,9 @@ HazkeyServerConnector::getComposingHiraganaWithCursor() {
  * @param text 入力する文字列
  * @param bypassKeymap trueならキーマップを適用せず、入力テーブルへそのまま渡す
  */
-void HazkeyServerConnector::inputChar(std::string text, bool bypassKeymap) {
+void HazkeyServerConnector::inputChar(
+    std::string text, bool bypassKeymap,
+    hazkey::commands::InputChar::JisKanaKey jisKanaKey) {
     // 状態を変更するRPCなので既存の読み取りキャッシュは無効になる
     invalidateCache();
     hazkey::RequestEnvelope request;
@@ -748,6 +754,7 @@ void HazkeyServerConnector::inputChar(std::string text, bool bypassKeymap) {
     if (bypassKeymap) {
         props->set_bypass_keymap(true);
     }
+    props->set_jis_kana_key(jisKanaKey);
     auto response = transact(request);
     if (response == std::nullopt) {
         HAZKEY_LOG_ERROR() << "Error while transacting inputChar().";
@@ -790,31 +797,49 @@ void HazkeyServerConnector::shiftKeyEvent(bool isRelease, bool alone) {
 }
 
 /**
- * @brief 現在の入力モードが直接入力か調べる
- * @return 直接入力ならtrue
+ * @brief 現在の入力モードを取得する
+ * @return 入力モード、失敗時はNORMAL
  */
-bool HazkeyServerConnector::currentInputModeIsDirect() {
-    if (cachedInputModeDirect_.has_value()) {
-        return cachedInputModeDirect_.value();
+hazkey::commands::CurrentInputModeInfo::InputMode
+HazkeyServerConnector::currentInputMode() {
+    if (cachedInputMode_.has_value()) {
+        return cachedInputMode_.value();
     }
     hazkey::RequestEnvelope request;
-    auto _ = request.mutable_get_current_input_mode();
+    request.mutable_get_current_input_mode();
     auto response = transact(request);
     if (response == std::nullopt) {
-        HAZKEY_LOG_ERROR() << "Error while transacting currentInputModeIsDirect().";
-        return false;
+        HAZKEY_LOG_ERROR() << "Error while transacting currentInputMode().";
+        return hazkey::commands::CurrentInputModeInfo::NORMAL;
     }
     auto responseVal = response.value();
     if (responseVal.status() != hazkey::SUCCESS) {
-        HAZKEY_LOG_ERROR() << "currentInputModeIsDirect: "
-                           << "server request failed";
-        return false;
+        HAZKEY_LOG_ERROR() << "currentInputMode: server request failed";
+        return hazkey::commands::CurrentInputModeInfo::NORMAL;
     }
-    cachedInputModeDirect_ =
-        responseVal.current_input_mode_info().input_mode() ==
-        hazkey::commands::CurrentInputModeInfo::InputMode::
-            CurrentInputModeInfo_InputMode_DIRECT;
-    return cachedInputModeDirect_.value();
+    cachedInputMode_ = responseVal.current_input_mode_info().input_mode();
+    return cachedInputMode_.value();
+}
+
+/**
+ * @brief 現在の入力モードが直接入力 (半角または全角) か調べる
+ * @return 直接入力ならtrue
+ */
+bool HazkeyServerConnector::currentInputModeIsDirect() {
+    return currentInputMode() != hazkey::commands::CurrentInputModeInfo::NORMAL;
+}
+
+/** @brief 全角の直接入力と通常入力を切り替える */
+void HazkeyServerConnector::toggleFullwidthDirect() {
+    invalidateCache();
+    hazkey::RequestEnvelope request;
+    request.mutable_toggle_fullwidth_direct();
+    auto response = transact(request);
+    if (response == std::nullopt) {
+        HAZKEY_LOG_ERROR() << "Error while transacting toggleFullwidthDirect().";
+    } else if (response->status() != hazkey::SUCCESS) {
+        HAZKEY_LOG_ERROR() << "toggleFullwidthDirect: server request failed";
+    }
 }
 
 /** @brief カーソル左の1文字を削除する */
@@ -1110,11 +1135,13 @@ HazkeyServerConnector::undoLastCommit(const std::string& expectedCommittedText,
 }
 
 /**
- * @brief 予測候補を先頭表記として受理する
- * @param index 受理する候補位置
- * @return 受理できた場合はtrue
+ * @brief 候補を先頭の表記として固定する
+ * @param index 固定する候補位置
+ * @return 固定の結果
  */
-bool HazkeyServerConnector::acceptPrediction(int index) {
+hazkey::commands::AcceptPredictionResult::Outcome
+HazkeyServerConnector::acceptPrediction(int index) {
+    using Result = hazkey::commands::AcceptPredictionResult;
     // completePrefixと異なり組成を維持するため、呼び出し側は表示を更新する
     invalidateCache();
     hazkey::RequestEnvelope request;
@@ -1123,14 +1150,30 @@ bool HazkeyServerConnector::acceptPrediction(int index) {
     auto response = transact(request);
     if (response == std::nullopt) {
         HAZKEY_LOG_ERROR() << "Error while transacting acceptPrediction().";
-        return false;
+        return Result::NOT_PINNABLE;
     }
-    auto responseVal = response.value();
-    if (responseVal.status() != hazkey::SUCCESS) {
-        HAZKEY_LOG_DEBUG() << "acceptPrediction: server request failed";
-        return false;
+    // 旧サーバは結果の種類を返さないため、処理結果で判定する
+    if (response->status() == hazkey::SUCCESS) {
+        return Result::PINNED;
     }
-    return true;
+    HAZKEY_LOG_DEBUG() << "acceptPrediction: server request failed";
+    return response->accept_prediction_result().outcome() ==
+                   Result::NEURAL_CONVERSION_DISABLED
+               ? Result::NEURAL_CONVERSION_DISABLED
+               : Result::NOT_PINNABLE;
+}
+
+/** @brief 先頭に固定した表記を解除する */
+void HazkeyServerConnector::unpinCandidate() {
+    invalidateCache();
+    hazkey::RequestEnvelope request;
+    request.mutable_unpin_candidate();
+    auto response = transact(request);
+    if (response == std::nullopt) {
+        HAZKEY_LOG_ERROR() << "Error while transacting unpinCandidate().";
+    } else if (response->status() != hazkey::SUCCESS) {
+        HAZKEY_LOG_ERROR() << "unpinCandidate: server request failed";
+    }
 }
 
 /**
@@ -1138,6 +1181,8 @@ bool HazkeyServerConnector::acceptPrediction(int index) {
  * @return 切替後の有効状態、失敗時はstd::nullopt
  */
 std::optional<bool> HazkeyServerConnector::toggleZenzai() {
+    // 無効にすると固定が外れるため、固定中の表記を含むキャッシュを捨てる
+    invalidateCache();
     hazkey::RequestEnvelope request;
     request.mutable_toggle_zenzai();
     auto response = transact(request);

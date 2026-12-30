@@ -155,10 +155,13 @@ class HazkeyServerConnector {
      *
      * @param text 挿入する文字列
      * @param bypassKeymap trueならキーマップを適用せず、入力テーブルへそのまま渡す (テンキーの入力用)
+     * @param jisKanaKey 届いた文字だけでは決まらない、JISかな配列のキーの種類
      * @details 送信前に読み取りキャッシュを無効化する
      *          応答失敗時は記録だけ残し、状態を変更しない
      */
-    void inputChar(std::string text, bool bypassKeymap = false);
+    void inputChar(std::string text, bool bypassKeymap = false,
+                   hazkey::commands::InputChar::JisKanaKey jisKanaKey =
+                       hazkey::commands::InputChar::JIS_KANA_KEY_UNSPECIFIED);
 
     /**
      * @brief [Shift]キー押下と解放を報告する
@@ -174,14 +177,28 @@ class HazkeyServerConnector {
     void shiftKeyEvent(bool isRelease, bool alone = true);
 
     /**
-     * @brief 直接入力方式かどうかを返す
+     * @brief 現在の入力モードを返す
      *
-     * @return 直接入力ならtrue
-     *         失敗時と非直接時はfalse
+     * @return 入力モード、失敗時はNORMAL
      * @details SUCCESS応答だけをキャッシュする
      *          状態変更RPCと再接続で無効化する
      */
+    hazkey::commands::CurrentInputModeInfo::InputMode currentInputMode();
+
+    /**
+     * @brief 直接入力方式 (半角または全角) かどうかを返す
+     *
+     * @return 直接入力ならtrue
+     *         失敗時と非直接時はfalse
+     */
     bool currentInputModeIsDirect();
+
+    /**
+     * @brief 全角の直接入力と通常入力を切り替える
+     *
+     * @details 送信前に読み取りキャッシュを無効化する
+     */
+    void toggleFullwidthDirect();
 
     /**
      * @brief カーソル左を1文字削除する
@@ -353,24 +370,30 @@ class HazkeyServerConnector {
         const std::string& expectedCommittedText, bool restoreLiveConversion);
 
     /**
-     * @brief 予測候補を先頭表記として受理し組成を継続する
+     * @brief 候補を先頭の表記として固定し組成を継続する
      *
-     * @param index 受理する候補位置
-     * @return 受理に成功した場合はtrue
-     *         送受信またはサーバ処理に失敗した場合はfalse
+     * @param index 固定する候補位置
+     * @return 固定できた場合はPINNED、ニューラル変換が無効の場合はNEURAL_CONVERSION_DISABLED、
+     *         それ以外の失敗 (送受信の失敗を含む) はNOT_PINNABLE
      * @details completePrefixと異なり組成を開いたままにする
-     *          受理後はpreeditと候補一覧の更新が必要になる
-     *
-     *          予測候補以外を指定するとサーバ処理は失敗して、falseを返す
+     *          固定後はpreeditと候補一覧の更新が必要になる
      *          送信前に読み取りキャッシュを無効化する
      */
-    bool acceptPrediction(int index);
+    hazkey::commands::AcceptPredictionResult::Outcome acceptPrediction(
+        int index);
+
+    /**
+     * @brief 先頭に固定した表記を解除する
+     *
+     * @details 入力中の読みは変わらないが、表記が変わるため表示の更新が必要になる
+     */
+    void unpinCandidate();
 
     /**
      * @brief Zenzai有効状態を切り替えサーバ組成を維持する
      *
      * @return 切替後の永続有効状態で欠落と失敗時はstd::nullopt
-     * @note 読み取りキャッシュを無効化しない
+     * @note 固定中の表記が変わるため、読み取りキャッシュを無効化する
      */
     std::optional<bool> toggleZenzai();
 
@@ -533,7 +556,7 @@ class HazkeyServerConnector {
      std::map<std::pair<int, std::string>, std::string> cachedComposingText_;             ///< 種別とpreeditをキーにする編集中文字列のキャッシュ
      std::optional<hazkey::commands::CandidatesResult> cachedCandidatesSuggest_;          ///< サジェスト候補のキャッシュ
      std::optional<hazkey::commands::CandidatesResult> cachedCandidatesFull_;             ///< 全文候補のキャッシュ
-     std::optional<bool> cachedInputModeDirect_;                                          ///< 直接入力かどうかのキャッシュ
+     std::optional<hazkey::commands::CurrentInputModeInfo::InputMode> cachedInputMode_;   ///< 入力モードのキャッシュ
 
      // 周辺文脈
      std::optional<std::pair<std::string, int>> lastSentContext_;                         ///< この接続で最後に送信に成功した文脈と基準位置 (組成開始・設定保存・再接続で破棄)

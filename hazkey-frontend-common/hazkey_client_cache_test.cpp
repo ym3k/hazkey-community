@@ -60,6 +60,10 @@ const char* requestType(const hazkey::RequestEnvelope& request) {
         case hazkey::RequestEnvelope::kGetCandidates: return "get_candidates";
         case hazkey::RequestEnvelope::kGetCurrentInputMode: return "get_current_input_mode";
         case hazkey::RequestEnvelope::kSetConfig: return "set_config";
+        case hazkey::RequestEnvelope::kAcceptPrediction: return "accept_prediction";
+        case hazkey::RequestEnvelope::kUnpinCandidate: return "unpin_candidate";
+        case hazkey::RequestEnvelope::kToggleFullwidthDirect: return "toggle_fullwidth_direct";
+        case hazkey::RequestEnvelope::kToggleZenzai: return "toggle_zenzai";
         default: return "other";
     }
 }
@@ -232,9 +236,9 @@ class FakeServer {
      * @param stamp 到達順番号
      * @param response 応答の書き込み先
      */
-    static void buildResponse(const hazkey::RequestEnvelope& request,
-                              const std::string& stamp,
-                              hazkey::ResponseEnvelope* response) {
+    void buildResponse(const hazkey::RequestEnvelope& request,
+                       const std::string& stamp,
+                       hazkey::ResponseEnvelope* response) {
         response->set_status(hazkey::SUCCESS);
         switch (request.payload_case()) {
             case hazkey::RequestEnvelope::kGetHiraganaWithCursor: {
@@ -242,6 +246,21 @@ class FakeServer {
                 text->set_beforecursosr("B" + stamp);
                 text->set_oncursor("|");
                 text->set_aftercursor("A" + stamp);
+                text->set_pinned_text("P" + stamp);
+                break;
+            }
+            case hazkey::RequestEnvelope::kAcceptPrediction: {
+                // 候補番号を結果の種類として返す (0は結果を付けない旧サーバの成功応答)
+                const int index = request.accept_prediction().index();
+                if (index == 0) {
+                    break;
+                }
+                const auto outcome = static_cast<
+                    hazkey::commands::AcceptPredictionResult::Outcome>(index);
+                response->mutable_accept_prediction_result()->set_outcome(outcome);
+                if (outcome != hazkey::commands::AcceptPredictionResult::PINNED) {
+                    response->set_status(hazkey::FAILED);
+                }
                 break;
             }
             case hazkey::RequestEnvelope::kGetComposingString:
@@ -272,8 +291,13 @@ class FakeServer {
             }
             case hazkey::RequestEnvelope::kGetCurrentInputMode:
                 response->mutable_current_input_mode_info()->set_input_mode(
-                    hazkey::commands::CurrentInputModeInfo::InputMode::
-                        CurrentInputModeInfo_InputMode_DIRECT);
+                    inputMode_);
+                break;
+            case hazkey::RequestEnvelope::kToggleFullwidthDirect:
+                inputMode_ =
+                    hazkey::commands::CurrentInputModeInfo::FULLWIDTH_DIRECT;
+                response->mutable_current_input_mode_info()->set_input_mode(
+                    inputMode_);
                 break;
             default:
                 break;  // 変更系とその他の読取には成功応答だけを返す
@@ -289,6 +313,8 @@ class FakeServer {
     std::vector<hazkey::commands::ModifierEvent_EventType> modifierEvents_;  ///< 受信した修飾子事象列
     long arrivalSeq_ = 0;                                                    ///< 応答へ付与する到達順番号
     int failGetCandidates_ = 0;                                              ///< 失敗応答の残り予約回数
+    hazkey::commands::CurrentInputModeInfo::InputMode inputMode_ =
+        hazkey::commands::CurrentInputModeInfo::DIRECT;                      ///< 現在の入力モード
     std::atomic<bool> stop_{false};                                          ///< 受付停止フラグ
 };
 
@@ -346,6 +372,29 @@ void readThroughHits(FakeServer& server, HazkeyServerConnector& connector) {
 }
 
 /**
+ * @brief 全角直接入力切替で入力モードのキャッシュが更新されることを検証する
+ * @param server 模擬サーバ
+ * @param connector 接続器
+ */
+void toggleFullwidthDirectInvalidatesInputModeCache(
+    FakeServer& server, HazkeyServerConnector& connector) {
+    server.resetCounts();
+    primeComposition(connector);
+    server.resetCounts();
+    CHECK(connector.currentInputModeIsDirect());
+    CHECK(countOf(server.counts(), "get_current_input_mode") == 1);
+
+    connector.toggleFullwidthDirect();
+    CHECK(countOf(server.counts(), "toggle_fullwidth_direct") == 1);
+
+    CHECK(connector.currentInputMode() ==
+          hazkey::commands::CurrentInputModeInfo::FULLWIDTH_DIRECT);
+    CHECK(countOf(server.counts(), "get_current_input_mode") == 2);
+    CHECK(connector.currentInputModeIsDirect());
+    CHECK(countOf(server.counts(), "get_current_input_mode") == 2);
+}
+
+/**
  * @brief 状態変更後に古い読取値が残らないことを検証する
  * @param server 模擬サーバ
  * @param connector 接続器
@@ -377,6 +426,12 @@ void mutationInvalidates(FakeServer& server, HazkeyServerConnector& connector) {
              c.setServerConfig(config);
          },
          "set_config"},
+        {"acceptPrediction",
+         [](HazkeyServerConnector& c) { c.acceptPrediction(0); }, "accept_prediction"},
+        {"unpinCandidate",
+         [](HazkeyServerConnector& c) { c.unpinCandidate(); }, "unpin_candidate"},
+        {"toggleZenzai",
+         [](HazkeyServerConnector& c) { c.toggleZenzai(); }, "toggle_zenzai"},
     };
     for (const auto& mutationCase : cases) {
         server.resetCounts();
@@ -549,6 +604,23 @@ void testClauseBoundaryPreservesCandidateMetadata(HazkeyServerConnector& connect
     CHECK(corrected.is_typo_correction());
 }
 
+/**
+ * @brief 候補の固定の結果と、固定中の表記が届くことを検証する
+ * @param connector 接続器
+ */
+void testPinOutcomeAndPinnedText(HazkeyServerConnector& connector) {
+    using Result = hazkey::commands::AcceptPredictionResult;
+    CHECK(connector.acceptPrediction(0) == Result::PINNED);  // 結果を付けない旧サーバ
+    CHECK(connector.acceptPrediction(Result::PINNED) == Result::PINNED);
+    CHECK(connector.acceptPrediction(Result::NOT_PINNABLE) == Result::NOT_PINNABLE);
+    CHECK(connector.acceptPrediction(Result::NEURAL_CONVERSION_DISABLED) ==
+          Result::NEURAL_CONVERSION_DISABLED);
+
+    const auto composing = connector.getComposingHiraganaWithCursor();
+    CHECK(composing.pinnedText.rfind("P", 0) == 0);
+    CHECK(composing.toString().find(composing.pinnedText) == std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -567,6 +639,7 @@ int main() {
         FakeServer server(socketPath);
         HazkeyServerConnector connector;
         readThroughHits(server, connector);
+        toggleFullwidthDirectInvalidatesInputModeCache(server, connector);
         mutationInvalidates(server, connector);
         shiftReleaseTypeTracksLoneState(server, connector);
         suggestAndFullDistinctSlots(server, connector);
@@ -574,6 +647,7 @@ int main() {
         reconnectInvalidates(server, connector);
         setContextSkipsDuplicates(server, connector);
         testClauseBoundaryPreservesCandidateMetadata(connector);
+        testPinOutcomeAndPinnedText(connector);
     }
 
     std::cout << "[PASS] hazkey_client_cache_test: all scenarios green"

@@ -17,6 +17,9 @@ msgstr ""
 msgid "[Direct Input]"
 msgstr ""
 
+msgid "[Fullwidth Direct Input]"
+msgstr ""
+
 msgid "削除可"
 msgstr ""
 
@@ -36,4 +39,16 @@ msgid "Live conversion enabled"
 msgstr ""
 
 msgid "Live conversion disabled"
+msgstr ""
+
+msgid "Pinned"
+msgstr ""
+
+msgid "This candidate cannot be pinned"
+msgstr ""
+
+msgid "Candidates cannot be pinned while neural conversion is disabled"
+msgstr ""
+
+msgid "No conversion result to pin is displayed"
 msgstr ""
