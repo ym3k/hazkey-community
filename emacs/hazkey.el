@@ -223,6 +223,8 @@ Its page_size isn't used, so that isn't surfaced here."
      (list :status (hazkey--pb-get-int fields 1)
            :error-message (hazkey--pb-get-string fields 2)
            :text (hazkey--pb-get-string fields 3)
+           :config (car (alist-get 100 fields))
+           :config-revision (or (hazkey--pb-get-int fields 103) 0)
            :full-commit (and commit-bytes
                              (eq (hazkey--pb-get-int (hazkey--pb-parse commit-bytes) 1) 1)))
      (when candidates-bytes
@@ -236,11 +238,19 @@ Its page_size isn't used, so that isn't surfaced here."
 (defun hazkey--build-new-composing-text ()
   (hazkey--pb-embedded-field 1 ""))
 
-(defun hazkey--build-input-char (text)
-  (hazkey--pb-embedded-field 3 (hazkey--pb-string-field 1 text)))
+(defun hazkey--build-input-char (text bypass-keymap)
+  "Request input of the character TEXT.
+Non-nil BYPASS-KEYMAP means to take it as it is, without applying the
+input style's replacements such as full-width digits."
+  (hazkey--pb-embedded-field
+   3 (concat (hazkey--pb-string-field 1 text)
+             (when bypass-keymap (hazkey--pb-bool-field 2 t)))))
 
 (defun hazkey--build-move-cursor (offset)
   (hazkey--pb-embedded-field 5 (hazkey--pb-int32-field 1 offset)))
+
+(defun hazkey--build-get-config ()
+  (hazkey--pb-embedded-field 100 ""))
 
 (defconst hazkey--commit-candidate 1)
 (defconst hazkey--commit-live 2)
@@ -291,6 +301,11 @@ and capitalized based on CURRENT-PREEDIT."
 (defvar hazkey--recv-buffer ""
   "Unibyte bytes received from `hazkey--process' but not yet consumed.")
 
+(defvar hazkey--config-revision nil
+  "Revision of the settings in use, as of the server's last response.")
+(defvar hazkey--keypad-mode nil
+  "Cached result of `hazkey--keypad-mode', as (REVISION . MODE).")
+
 (defun hazkey--private-directory-p (dir &optional follow)
   "Return non-nil if DIR is a directory only the current user can access.
 A symlink is rejected unless FOLLOW is non-nil."
@@ -327,7 +342,8 @@ Return non-nil and set `hazkey--process' on success."
   (when (and hazkey--process (process-live-p hazkey--process))
     (delete-process hazkey--process))
   (setq hazkey--process nil
-        hazkey--recv-buffer "")
+        hazkey--recv-buffer ""
+        hazkey--keypad-mode nil)
   (condition-case nil
       (progn
         (setq hazkey--process
@@ -413,6 +429,7 @@ parsed ResponseEnvelope plist. Wait up to TIMEOUT (default 5) seconds."
       ;; taken for the next request's, so give up on this connection.
       (unless resp
         (delete-process hazkey--process)))
+    (setq hazkey--config-revision (plist-get resp :config-revision))
     (unless (eq (plist-get resp :status) hazkey--status-success)
       (message "hazkey: server error: %s" (plist-get resp :error-message)))
     resp))
@@ -420,8 +437,8 @@ parsed ResponseEnvelope plist. Wait up to TIMEOUT (default 5) seconds."
 (defun hazkey--req-new-composing-text ()
   (hazkey--transact (hazkey--build-new-composing-text)))
 
-(defun hazkey--req-input-char (text)
-  (hazkey--transact (hazkey--build-input-char text)))
+(defun hazkey--req-input-char (text &optional bypass-keymap)
+  (hazkey--transact (hazkey--build-input-char text bypass-keymap)))
 
 (defun hazkey--req-delete-left ()
   (hazkey--transact (hazkey--build-delete-left)))
@@ -438,6 +455,22 @@ parsed ResponseEnvelope plist. Wait up to TIMEOUT (default 5) seconds."
 
 (defun hazkey--req-adjust-clause-boundary (offset)
   (hazkey--transact (hazkey--build-adjust-clause-boundary offset)))
+
+(defun hazkey--keypad-mode ()
+  "Return how the keypad should input characters: `half', `full', or nil
+to bypass conversion, as set in Hazkey Community's settings window."
+  (unless (and hazkey--keypad-mode
+               (eql (car hazkey--keypad-mode) hazkey--config-revision))
+    (let* ((resp (hazkey--transact (hazkey--build-get-config)))
+           (config (hazkey--pb-parse (or (plist-get resp :config) "")))
+           ;; The first profile is the current one.
+           (profile (hazkey--pb-parse (or (car (alist-get 2 config)) ""))))
+      (setq hazkey--keypad-mode
+            (cons hazkey--config-revision
+                  (pcase (hazkey--pb-get-int profile 135)
+                    (2 'half)
+                    (3 'full))))))
+  (cdr hazkey--keypad-mode))
 
 (defun hazkey--req-commit (kind index text)
   (hazkey--transact (hazkey--build-commit kind index text)))
@@ -986,9 +1019,22 @@ unconverted, in the preedit."
 
 ;;; Commands
 
-(defun hazkey-input-char ()
+(defvar hazkey-mode)
+
+(defun hazkey--fix-number-separator ()
+  "Make the 。 or 、 just typed after a half-width digit a . or , instead.
+Call this before entering another digit: only then is it clear that it
+belongs to a number, as in 3.14 or 1,000, and doesn't end a sentence."
+  (when (hazkey--composing-p)
+    (let ((text (or (plist-get (hazkey--req-get-composing-string) :text) "")))
+      (when (string-match "[0-9]\\([。．]\\|[、，]\\)\\'" text)
+        (hazkey--req-delete-left)
+        (hazkey--req-input-char
+         (if (string-match-p "[。．]" (match-string 1 text)) "." ",") t)))))
+
+(defun hazkey-input-char (&optional bypass-keymap)
   "Forward the character that invoked this command to hazkey-server as
-romaji input."
+romaji input. See `hazkey--build-input-char' for BYPASS-KEYMAP."
   (interactive)
   ;; Like fcitx5-hazkey, take typing on after F6-F10 as confirming the result.
   (when hazkey--char-type-converted
@@ -997,7 +1043,9 @@ romaji input."
   ;; fetched for it, so the stale box must go before the preedit refresh
   ;; or it would keep showing alongside the updated preedit.
   (hazkey--candidates-dismiss)
-  (hazkey--req-input-char (char-to-string last-command-event))
+  (when (<= ?0 last-command-event ?9)
+    (hazkey--fix-number-separator))
+  (hazkey--req-input-char (char-to-string last-command-event) bypass-keymap)
   (hazkey--preedit-update))
 
 (defun hazkey-delete-backward ()
@@ -1131,11 +1179,58 @@ keep composing the rest and show the candidates for it."
 treat the digit as ordinary input if no candidate list is showing."
   (interactive)
   (let ((digit (- last-command-event ?0)))
-    (cond
-     ((and hazkey--candidates (<= 1 digit (length hazkey--candidates)))
-      (hazkey--commit-candidate (1- digit)))
-     ((hazkey--composing-p) (hazkey-input-char))
-     (t (self-insert-command 1)))))
+    (if (and hazkey--candidates (<= 1 digit (length hazkey--candidates)))
+        (hazkey--commit-candidate (1- digit))
+      (hazkey-input-char))))
+
+(defconst hazkey--keypad-chars
+  (append '((kp-decimal . ?.) (kp-add . ?+) (kp-subtract . ?-) (kp-multiply . ?*)
+            (kp-divide . ?/) (kp-equal . ?=) (kp-separator . ?,))
+          (cl-loop for c from ?0 to ?9
+                   collect (cons (intern (format "kp-%c" c)) c)))
+  "Alist from the events of the keypad's keys to the characters on them.")
+
+(defun hazkey-keypad-char ()
+  "Input the character on the keypad key that invoked this command.
+Its width, and whether it takes part in conversion at all, follow the
+keypad setting in Hazkey Community's settings window."
+  (interactive)
+  (let* ((char (cdr (assq last-command-event hazkey--keypad-chars)))
+         (last-command-event char))
+    (if (and hazkey--candidates (<= ?1 char ?9))
+        (hazkey-select-candidate-by-digit)
+      (pcase (hazkey--keypad-mode)
+        ('half (hazkey-input-char t))
+        ('full (let ((last-command-event (+ char (- ?！ ?!))))
+                 (hazkey-input-char t)))
+        (_ (hazkey--commit-all)
+           (self-insert-command 1))))))
+
+(defun hazkey-space ()
+  "Convert if composing; otherwise insert a space.
+It is full-width or half-width as set in Hazkey Community's settings
+window. Use `hazkey-halfwidth-space' to always get a half-width one."
+  (interactive)
+  (if (hazkey--composing-p)
+      (hazkey-show-candidates)
+    (let ((command (let ((hazkey-mode nil)) (key-binding " ")))
+          text)
+      ;; Leave it alone where it does something else than insert a space.
+      (when (memq command '(self-insert-command org-self-insert-command))
+        (hazkey--req-input-char " ")
+        (setq text (plist-get (hazkey--req-get-composing-string) :text))
+        (hazkey--req-new-composing-text))
+      (if (member text '(nil "" " "))
+          (when command (call-interactively command))
+        (insert text)))))
+
+(defun hazkey-halfwidth-space ()
+  "Insert a half-width space, into the composing text if there is any."
+  (interactive)
+  (let ((last-command-event ?\s))
+    (if (hazkey--composing-p)
+        (hazkey-input-char t)
+      (self-insert-command 1))))
 
 (defun hazkey--convert-char-type (char-type)
   "Show the whole composing text as CHAR-TYPE in the preedit."
@@ -1188,6 +1283,17 @@ otherwise confirm the preedit as shown, otherwise a plain newline."
    ((hazkey--composing-p) (hazkey--commit-preedit))
    (t (newline))))
 
+(defun hazkey--commit-all ()
+  "Commit the whole composing text, if any."
+  (when (hazkey--composing-p)
+    (hazkey-commit))
+  ;; If the candidate covered only the beginning of the reading, the rest
+  ;; is still composing; commit that as it is.
+  (when (hazkey--composing-p)
+    (hazkey--candidates-dismiss)
+    (hazkey--preedit-update)
+    (hazkey--commit-preedit)))
+
 (defun hazkey-cancel ()
   "Abandon the current composing text and/or candidate list."
   (interactive)
@@ -1217,7 +1323,6 @@ so that the key keeps its usual meaning otherwise."
                               #'hazkey-input-char)))
     (pcase-dolist (`(,key . ,command)
                    '(("DEL" . hazkey-delete-backward)
-                     ("SPC" . hazkey-show-candidates)
                      ("TAB" . hazkey-show-candidates)
                      ("RET" . hazkey-commit)
                      ("C-g" . hazkey-cancel)
@@ -1233,6 +1338,10 @@ so that the key keeps its usual meaning otherwise."
                      ("<f9>" . hazkey-convert-to-fullwidth-alphabet)
                      ("<f10>" . hazkey-convert-to-alphabet)))
       (define-key map (kbd key) (hazkey--key-when-composing command)))
+    (define-key map (kbd "SPC") #'hazkey-space)
+    (define-key map (kbd "S-SPC") #'hazkey-halfwidth-space)
+    (pcase-dolist (`(,key . ,_) hazkey--keypad-chars)
+      (define-key map (vector key) #'hazkey-keypad-char))
     map)
   "Keymap active while `hazkey-mode' is enabled.")
 
@@ -1284,14 +1393,7 @@ this first commits it (or the highlighted candidate) as `hazkey-commit'
 does."
   (interactive)
   (when hazkey-mode
-    ;; Each commit may leave the rest of the reading composing, if the
-    ;; candidate covered only its beginning; commit that as it is.
-    (when (hazkey--composing-p)
-      (hazkey-commit))
-    (when (hazkey--composing-p)
-      (hazkey--candidates-dismiss)
-      (hazkey--preedit-update)
-      (hazkey--commit-preedit))
+    (hazkey--commit-all)
     (hazkey-mode -1)))
 
 ;;;###autoload
