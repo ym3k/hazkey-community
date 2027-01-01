@@ -656,8 +656,14 @@ Return a cons of markers spanning the inserted text."
   "Region of the invisible placeholder character backing the preedit overlay.")
 (make-variable-buffer-local 'hazkey--preedit-overlay-placeholder-region)
 
-(defvar hazkey--candidates nil "Current candidate list (list of plists), or nil.")
-(defvar hazkey--candidate-index 0 "Index of the currently highlighted candidate.")
+(defvar-local hazkey--candidates nil
+  "Current candidate list (list of plists), or nil.")
+(defvar-local hazkey--candidate-index 0
+  "Index of the currently highlighted candidate.")
+
+(defvar hazkey--composing-buffer nil
+  "The buffer with a live preedit session, if any.
+All buffers share the server's one composing text, so only one can have it.")
 
 (defvar hazkey--preedit-text nil "Text currently shown in the preedit.")
 (make-variable-buffer-local 'hazkey--preedit-text)
@@ -704,13 +710,20 @@ so that has to go back to the end before editing the text.")
   (hazkey--preedit-clean-up)
   (setq hazkey--preedit-point-origin (copy-marker (point)))
   (hazkey--preedit-overlay-make-overlay hazkey--preedit-point-origin)
-  (setq hazkey--preedit-in-session-flag t))
+  (setq hazkey--preedit-in-session-flag t
+        hazkey--composing-buffer (current-buffer))
+  (add-hook 'pre-command-hook #'hazkey--before-command nil t)
+  (add-hook 'before-save-hook #'hazkey--settle nil t))
 
 (defun hazkey--preedit-clean-up ()
   "End the current preedit session, discarding any uncommitted text."
   (hazkey--preedit-overlay-delete-overlay)
   (when hazkey--preedit-in-session-flag
     (goto-char hazkey--preedit-point-origin))
+  (when (eq hazkey--composing-buffer (current-buffer))
+    (setq hazkey--composing-buffer nil))
+  (remove-hook 'pre-command-hook #'hazkey--before-command t)
+  (remove-hook 'before-save-hook #'hazkey--settle t)
   (setq hazkey--preedit-point-origin nil
         hazkey--preedit-in-session-flag nil
         hazkey--preedit-text nil
@@ -985,7 +998,7 @@ instead of starting at column 0 of the next line."
                                                       'hazkey-cand-overlay-odd-face)))))
              "\n"))))
 
-(defvar hazkey--cand-fallback-overlay nil
+(defvar-local hazkey--cand-fallback-overlay nil
   "Overlay used for the degraded fallback candidate display, if active.")
 
 (defun hazkey--cand-fallback-clear ()
@@ -1049,6 +1062,54 @@ unconverted, in the preedit."
 
 (defvar hazkey-mode)
 
+;; While composing, the buffer contains placeholders for the overlays, which
+;; other commands would take for text, or even save. Commit before they run.
+
+(defun hazkey--insert (text)
+  "Insert the committed TEXT, filling the line if `auto-fill-mode' is on."
+  (insert text)
+  (when auto-fill-function
+    (funcall auto-fill-function)))
+
+(defun hazkey--settle-locally ()
+  "Insert the preedit as shown, without involving the server."
+  (let ((text hazkey--preedit-text)
+        (origin (marker-position hazkey--preedit-point-origin)))
+    (hazkey--clean-up-changes-on-buffer)
+    (when text
+      (hazkey--insert text))
+    (dolist (window (get-buffer-window-list nil nil t))
+      (when (= (window-point window) origin)
+        (set-window-point window (point))))))
+
+(defun hazkey--settle ()
+  "Commit the whole composing text of the current buffer, if any.
+If the server can't be told, insert the preedit as shown regardless."
+  (when (hazkey--composing-p)
+    (when (and (process-live-p hazkey--process)
+               (eq (current-buffer) (window-buffer)))
+      (with-demoted-errors "hazkey: %S"
+        (hazkey--commit-all)))
+    (when (hazkey--composing-p)
+      (hazkey--settle-locally))))
+
+(defun hazkey--before-command ()
+  "Commit the composing text unless the next command is one of ours."
+  (unless (or (memq this-command '(nil undefined ignore))
+              (and (symbolp this-command)
+                   (string-prefix-p "hazkey-" (symbol-name this-command))))
+    (hazkey--settle)))
+
+(defun hazkey--start-composing ()
+  "Prepare the server for a new composing text in the current buffer."
+  (barf-if-buffer-read-only)
+  ;; The buffer may have been switched by something else than a command.
+  (when (buffer-live-p hazkey--composing-buffer)
+    (with-current-buffer hazkey--composing-buffer
+      (hazkey--settle)))
+  ;; Something may be left over, such as from a buffer that was killed.
+  (hazkey--req-new-composing-text))
+
 (defun hazkey--fix-number-separator ()
   "Make the 。 or 、 just typed after a half-width digit a . or , instead.
 Call this before entering another digit: only then is it clear that it
@@ -1067,11 +1128,15 @@ romaji input. See `hazkey--build-input-char' for BYPASS-KEYMAP."
   ;; Like fcitx5-hazkey, take typing on after F6-F10 as confirming the result.
   (when hazkey--char-type-converted
     (hazkey--commit-preedit))
+  ;; If the connection was lost, so was the composing text.
+  (unless (process-live-p hazkey--process)
+    (hazkey--settle))
   ;; Editing the composing text invalidates any candidate list already
   ;; fetched for it, so the stale box must go before the preedit refresh
   ;; or it would keep showing alongside the updated preedit.
   (hazkey--candidates-dismiss)
   (unless (hazkey--composing-p)
+    (hazkey--start-composing)
     (hazkey--req-set-context))
   (when (<= ?0 last-command-event ?9)
     (hazkey--fix-number-separator))
@@ -1185,7 +1250,7 @@ keep composing the rest and show the candidates for it."
           (hazkey--candidates-dismiss)
           (hazkey--preedit-update))
       (hazkey--clean-up-changes-on-buffer)
-      (insert text)
+      (hazkey--insert text)
       (if (plist-get resp :full-commit)
           (hazkey--req-new-composing-text)
         ;; What was just committed is now context for the rest.
@@ -1203,7 +1268,7 @@ keep composing the rest and show the candidates for it."
         (hazkey--req-commit hazkey--commit-live hazkey--live-index text)
       (hazkey--req-commit hazkey--commit-raw -1 text))
     (hazkey--clean-up-changes-on-buffer)
-    (insert text)
+    (hazkey--insert text)
     (hazkey--req-new-composing-text)))
 
 (defun hazkey-select-candidate-by-digit ()
@@ -1249,6 +1314,7 @@ window. Use `hazkey-halfwidth-space' to always get a half-width one."
           text)
       ;; Leave it alone where it does something else than insert a space.
       (when (memq command '(self-insert-command org-self-insert-command))
+        (hazkey--start-composing)
         (hazkey--req-input-char " ")
         (setq text (plist-get (hazkey--req-get-composing-string) :text))
         (hazkey--req-new-composing-text))
@@ -1329,12 +1395,17 @@ otherwise confirm the preedit as shown, otherwise a plain newline."
 (defun hazkey-cancel ()
   "Abandon the current composing text and/or candidate list."
   (interactive)
-  (hazkey--clean-up-changes-on-buffer)
-  ;; Only reset server-side state if we're already connected: don't spawn
-  ;; a server connection just to disable the mode or cancel with nothing
-  ;; composed.
-  (when (and hazkey--process (process-live-p hazkey--process))
-    (hazkey--req-new-composing-text)))
+  (let ((composing (hazkey--composing-p)))
+    (hazkey--clean-up-changes-on-buffer)
+    ;; Don't start a server just for this, nor disturb what another buffer
+    ;; may be composing.
+    (when (and composing (process-live-p hazkey--process))
+      (hazkey--req-new-composing-text))))
+
+;; Typing replaces the region in `delete-selection-mode'.
+(dolist (command '(hazkey-input-char hazkey-select-candidate-by-digit
+                   hazkey-keypad-char hazkey-space hazkey-halfwidth-space))
+  (put command 'delete-selection t))
 
 ;;; Minor mode
 
