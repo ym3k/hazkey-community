@@ -3,9 +3,10 @@
 ;; This file is part of Hazkey Community
 ;; (https://github.com/presire/hazkey-community).
 
-;; The code under "Display" below, which draws the preedit and the candidate
-;; box, is derived from mozc.el (https://github.com/google/mozc), which is
-;; distributed under the following terms:
+;; The faces, and the code under "Display" below, which draws the preedit
+;; and the candidate box, are derived from mozc.el
+;; (https://github.com/google/mozc), which is distributed under the
+;; following terms:
 ;;
 ;; Copyright 2010-2021, Google Inc. All rights reserved.
 ;;
