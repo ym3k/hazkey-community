@@ -238,6 +238,13 @@ Its page_size isn't used, so that isn't surfaced here."
 (defun hazkey--build-new-composing-text ()
   (hazkey--pb-embedded-field 1 ""))
 
+(defun hazkey--build-set-context (text cursor)
+  "Tell the server that TEXT surrounds the composing text.
+CURSOR is the number of characters of TEXT that precede it."
+  (hazkey--pb-embedded-field
+   2 (concat (hazkey--pb-string-field 1 text)
+             (hazkey--pb-int32-field 2 cursor))))
+
 (defun hazkey--build-input-char (text bypass-keymap)
   "Request input of the character TEXT.
 Non-nil BYPASS-KEYMAP means to take it as it is, without applying the
@@ -436,6 +443,27 @@ parsed ResponseEnvelope plist. Wait up to TIMEOUT (default 5) seconds."
 
 (defun hazkey--req-new-composing-text ()
   (hazkey--transact (hazkey--build-new-composing-text)))
+
+(defconst hazkey--context-length 256
+  "How many characters before point to send as context.
+The server doesn't keep more.")
+(defconst hazkey--context-length-after 40
+  "Like `hazkey--context-length', but for the characters after point.")
+
+(defun hazkey--req-set-context ()
+  "Send the text around point, for the server to convert in its context.
+Whether it uses that is up to Hazkey Community's settings window. It
+forgets the context when the composing text is reset."
+  (let* ((start (max (- (point) hazkey--context-length)
+                     ;; Leave out the minibuffer's prompt.
+                     (if (minibufferp) (minibuffer-prompt-end) (point-min))))
+         (end (min (+ (point) hazkey--context-length-after) (point-max)))
+         (text (buffer-substring-no-properties (min start (point)) end)))
+    (hazkey--transact
+     (hazkey--build-set-context
+      ;; Raw bytes and surrogates can't be encoded in UTF-8.
+      (replace-regexp-in-string "[^\x1-\xd7ff\xe000-\x10ffff]" " " text t t)
+      (- (point) (min start (point)))))))
 
 (defun hazkey--req-input-char (text &optional bypass-keymap)
   (hazkey--transact (hazkey--build-input-char text bypass-keymap)))
@@ -1043,6 +1071,8 @@ romaji input. See `hazkey--build-input-char' for BYPASS-KEYMAP."
   ;; fetched for it, so the stale box must go before the preedit refresh
   ;; or it would keep showing alongside the updated preedit.
   (hazkey--candidates-dismiss)
+  (unless (hazkey--composing-p)
+    (hazkey--req-set-context))
   (when (<= ?0 last-command-event ?9)
     (hazkey--fix-number-separator))
   (hazkey--req-input-char (char-to-string last-command-event) bypass-keymap)
@@ -1158,6 +1188,8 @@ keep composing the rest and show the candidates for it."
       (insert text)
       (if (plist-get resp :full-commit)
           (hazkey--req-new-composing-text)
+        ;; What was just committed is now context for the rest.
+        (hazkey--req-set-context)
         (hazkey--preedit-update)
         (when (hazkey--composing-p)
           (hazkey-show-candidates))))))
