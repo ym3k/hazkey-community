@@ -264,10 +264,20 @@ KIND is one of the `hazkey--commit-*' constants; INDEX is -1 for
 (defun hazkey--build-delete-right ()
   (hazkey--pb-embedded-field 8 ""))
 
-(defun hazkey--build-get-composing-string ()
-  "Request the composing text as hiragana (CharType.HIRAGANA = 0)."
+;; GetComposingString's CharType.
+(defconst hazkey--hiragana 0)
+(defconst hazkey--katakana-full 1)
+(defconst hazkey--katakana-half 2)
+(defconst hazkey--alphabet-full 3)
+(defconst hazkey--alphabet-half 4)
+
+(defun hazkey--build-get-composing-string (char-type current-preedit)
+  "Request the composing text as CHAR-TYPE, one of the constants above.
+For the alphabet types, the server cycles through lower case, upper case
+and capitalized based on CURRENT-PREEDIT."
   (hazkey--pb-embedded-field
-   9 (concat (hazkey--pb-varint-field 1 0) (hazkey--pb-string-field 2 ""))))
+   9 (concat (hazkey--pb-varint-field 1 char-type)
+             (hazkey--pb-string-field 2 current-preedit))))
 
 (defun hazkey--build-get-candidates (is-suggest)
   (hazkey--pb-embedded-field 11 (hazkey--pb-bool-field 1 is-suggest)))
@@ -416,8 +426,9 @@ parsed ResponseEnvelope plist. Wait up to TIMEOUT (default 5) seconds."
 (defun hazkey--req-delete-left ()
   (hazkey--transact (hazkey--build-delete-left)))
 
-(defun hazkey--req-get-composing-string ()
-  (hazkey--transact (hazkey--build-get-composing-string)))
+(defun hazkey--req-get-composing-string (&optional char-type current-preedit)
+  (hazkey--transact (hazkey--build-get-composing-string
+                     (or char-type hazkey--hiragana) (or current-preedit ""))))
 
 (defun hazkey--req-get-candidates (is-suggest)
   (hazkey--transact (hazkey--build-get-candidates is-suggest)))
@@ -602,6 +613,10 @@ The server represents the boundary by its cursor in the composing text,
 so that has to go back to the end before editing the text.")
 (make-variable-buffer-local 'hazkey--clause-adjusted)
 
+(defvar hazkey--char-type-converted nil
+  "Non-nil if the preedit shows the result of `hazkey--convert-char-type'.")
+(make-variable-buffer-local 'hazkey--char-type-converted)
+
 (defun hazkey--composing-p ()
   hazkey--preedit-in-session-flag)
 
@@ -639,7 +654,8 @@ so that has to go back to the end before editing the text.")
         hazkey--preedit-in-session-flag nil
         hazkey--preedit-text nil
         hazkey--live-index nil
-        hazkey--clause-adjusted nil))
+        hazkey--clause-adjusted nil
+        hazkey--char-type-converted nil))
 
 (defun hazkey--preedit-make-text (text)
   "Underline the whole preedit TEXT, mirroring `mozc-preedit-make-text'.
@@ -679,7 +695,8 @@ once backspacing has cleared the whole composing text."
   (unless hazkey--preedit-in-session-flag
     (hazkey--preedit-init))
   (let ((text (hazkey--fetch-preedit-text)))
-    (setq hazkey--preedit-text text)
+    (setq hazkey--preedit-text text
+          hazkey--char-type-converted nil)
     (if (string-empty-p text)
         (hazkey--preedit-clean-up)
       (hazkey--preedit-overlay-put-text nil)
@@ -973,6 +990,9 @@ unconverted, in the preedit."
   "Forward the character that invoked this command to hazkey-server as
 romaji input."
   (interactive)
+  ;; Like fcitx5-hazkey, take typing on after F6-F10 as confirming the result.
+  (when hazkey--char-type-converted
+    (hazkey--commit-preedit))
   ;; Editing the composing text invalidates any candidate list already
   ;; fetched for it, so the stale box must go before the preedit refresh
   ;; or it would keep showing alongside the updated preedit.
@@ -994,6 +1014,7 @@ fall back to ordinary backward delete."
 (defun hazkey--set-candidates (candidates)
   "Show CANDIDATES, just received from the server, with the first focused."
   (setq hazkey--live-index nil
+        hazkey--char-type-converted nil
         hazkey--candidates candidates
         hazkey--candidate-index 0)
   (when candidates
@@ -1116,6 +1137,48 @@ treat the digit as ordinary input if no candidate list is showing."
      ((hazkey--composing-p) (hazkey-input-char))
      (t (self-insert-command 1)))))
 
+(defun hazkey--convert-char-type (char-type)
+  "Show the whole composing text as CHAR-TYPE in the preedit."
+  (when (hazkey--composing-p)
+    (hazkey--candidates-dismiss)
+    (let ((text (plist-get (hazkey--req-get-composing-string
+                            char-type hazkey--preedit-text)
+                           :text)))
+      (if (string-empty-p (or text ""))
+          (hazkey--preedit-update)
+        (setq hazkey--preedit-text text
+              hazkey--live-index nil
+              hazkey--char-type-converted t)
+        (hazkey--preedit-overlay-put-text
+         (propertize text 'face 'hazkey-preedit-selected-face))))))
+
+(defun hazkey-convert-to-hiragana ()
+  "Convert the composing text to hiragana."
+  (interactive)
+  (hazkey--convert-char-type hazkey--hiragana))
+
+(defun hazkey-convert-to-katakana ()
+  "Convert the composing text to katakana."
+  (interactive)
+  (hazkey--convert-char-type hazkey--katakana-full))
+
+(defun hazkey-convert-to-halfwidth-katakana ()
+  "Convert the composing text to half-width katakana."
+  (interactive)
+  (hazkey--convert-char-type hazkey--katakana-half))
+
+(defun hazkey-convert-to-fullwidth-alphabet ()
+  "Convert the composing text to the letters typed, in full width.
+Repeat to switch between lower case, upper case and capitalized."
+  (interactive)
+  (hazkey--convert-char-type hazkey--alphabet-full))
+
+(defun hazkey-convert-to-alphabet ()
+  "Convert the composing text to the letters typed.
+Repeat to switch between lower case, upper case and capitalized."
+  (interactive)
+  (hazkey--convert-char-type hazkey--alphabet-half))
+
 (defun hazkey-commit ()
   "Confirm the highlighted candidate if a candidate list is showing,
 otherwise confirm the preedit as shown, otherwise a plain newline."
@@ -1163,7 +1226,12 @@ so that the key keeps its usual meaning otherwise."
                      ("<down>" . hazkey-next-candidate)
                      ("<up>" . hazkey-previous-candidate)
                      ("S-<left>" . hazkey-shrink-clause)
-                     ("S-<right>" . hazkey-extend-clause)))
+                     ("S-<right>" . hazkey-extend-clause)
+                     ("<f6>" . hazkey-convert-to-hiragana)
+                     ("<f7>" . hazkey-convert-to-katakana)
+                     ("<f8>" . hazkey-convert-to-halfwidth-katakana)
+                     ("<f9>" . hazkey-convert-to-fullwidth-alphabet)
+                     ("<f10>" . hazkey-convert-to-alphabet)))
       (define-key map (kbd key) (hazkey--key-when-composing command)))
     map)
   "Keymap active while `hazkey-mode' is enabled.")
