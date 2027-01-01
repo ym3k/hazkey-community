@@ -31,7 +31,7 @@
 ;;   (global-set-key [hiragana-katakana] #'hazkey-on)
 ;;   (global-set-key [muhenkan] #'hazkey-off)
 ;;
-;; v1/MVP scope: the Shift-alone direct-input toggle isn't wired up.
+;; See README.md in this directory for the keys and settings (in Japanese).
 
 ;;; Code:
 
@@ -145,8 +145,8 @@ sign-extend to 64 bits, then varint-encode as unsigned."
 (defun hazkey--pb-embedded-field (field-number inner-bytes)
   "Wrap already-encoded submessage INNER-BYTES as embedded FIELD-NUMBER.
 Used both for real submessages and for the empty request messages
-(NewComposingText, DeleteLeft, DeleteRight), which serialize as a
-zero-length embedded message."
+(NewComposingText, DeleteLeft), which serialize as a zero-length embedded
+message."
   (concat (hazkey--pb-tag field-number 2)
           (hazkey--pb-encode-varint (length inner-bytes))
           inner-bytes))
@@ -277,9 +277,6 @@ KIND is one of the `hazkey--commit-*' constants; INDEX is -1 for
 
 (defun hazkey--build-delete-left ()
   (hazkey--pb-embedded-field 7 ""))
-
-(defun hazkey--build-delete-right ()
-  (hazkey--pb-embedded-field 8 ""))
 
 ;; GetComposingString's CharType.
 (defconst hazkey--hiragana 0)
@@ -586,8 +583,6 @@ Return a cons of markers spanning the inserted text."
 
 ;;;; Utilities for position and window coordinates
 
-(defvar hazkey--cached-header-line-height nil "Cached height of the header line.")
-
 (defun hazkey--posn-at-point (&optional pos window)
   "Like `posn-at-point', fixed for terminals at the start of a wrapped line."
   (let ((posn (posn-at-point pos window)))
@@ -616,45 +611,29 @@ Return a cons of markers spanning the inserted text."
 
 (defsubst hazkey--posn-y (position)
   "Y offset from the top of the buffer area, including header/tab lines."
-  (let ((y (cdr (posn-x-y position))))
-    (cond ((fboundp #'window-tab-line-height)
-           (+ y (window-tab-line-height) (window-header-line-height)))
-          ((or (null header-line-format) (<= emacs-major-version 23)) y)
-          (t (+ y (or hazkey--cached-header-line-height
-                      (setq hazkey--cached-header-line-height
-                            (hazkey--header-line-height))
-                      0))))))
+  (+ (cdr (posn-x-y position))
+     (window-tab-line-height) (window-header-line-height)))
 
 (defsubst hazkey--window-width (&optional window)
   "Return the width of WINDOW in pixels."
   (let ((rect (window-inside-pixel-edges window)))
     (- (nth 2 rect) (nth 0 rect))))
 
-(defun hazkey--header-line-height ()
-  (let ((posn (posn-at-x-y 0 0)))
-    (if (eq (posn-area posn) 'header-line)
-        (cdr (posn-object-width-height posn)))))
-
 ;;;; Preedit overlay
 
-(defvar hazkey--preedit-in-session-flag nil
+(defvar-local hazkey--preedit-in-session-flag nil
   "Non-nil means the current buffer has a live preedit session.")
-(make-variable-buffer-local 'hazkey--preedit-in-session-flag)
 
-(defvar hazkey--preedit-point-origin nil
+(defvar-local hazkey--preedit-point-origin nil
   "Marker at the insertion point of the current composing text.")
-(make-variable-buffer-local 'hazkey--preedit-point-origin)
 
-(defvar hazkey--preedit-posn-origin nil
+(defvar-local hazkey--preedit-posn-origin nil
   "Cached `hazkey--posn-at-point' result at `hazkey--preedit-point-origin'.")
-(make-variable-buffer-local 'hazkey--preedit-posn-origin)
 
-(defvar hazkey--preedit-overlay nil "Overlay which shows the preedit.")
-(make-variable-buffer-local 'hazkey--preedit-overlay)
+(defvar-local hazkey--preedit-overlay nil "Overlay which shows the preedit.")
 
-(defvar hazkey--preedit-overlay-placeholder-region nil
+(defvar-local hazkey--preedit-overlay-placeholder-region nil
   "Region of the invisible placeholder character backing the preedit overlay.")
-(make-variable-buffer-local 'hazkey--preedit-overlay-placeholder-region)
 
 (defvar-local hazkey--candidates nil
   "Current candidate list (list of plists), or nil.")
@@ -665,24 +644,20 @@ Return a cons of markers spanning the inserted text."
   "The buffer with a live preedit session, if any.
 All buffers share the server's one composing text, so only one can have it.")
 
-(defvar hazkey--preedit-text nil "Text currently shown in the preedit.")
-(make-variable-buffer-local 'hazkey--preedit-text)
+(defvar-local hazkey--preedit-text nil "Text currently shown in the preedit.")
 
-(defvar hazkey--live-index nil
+(defvar-local hazkey--live-index nil
   "Index of the candidate shown in the preedit by live conversion, or nil.
 It refers to the last candidate list the server sent, so it's only valid
 until the next one is requested.")
-(make-variable-buffer-local 'hazkey--live-index)
 
-(defvar hazkey--clause-adjusted nil
+(defvar-local hazkey--clause-adjusted nil
   "Non-nil if the clause boundary was moved since conversion started.
 The server represents the boundary by its cursor in the composing text,
 so that has to go back to the end before editing the text.")
-(make-variable-buffer-local 'hazkey--clause-adjusted)
 
-(defvar hazkey--char-type-converted nil
+(defvar-local hazkey--char-type-converted nil
   "Non-nil if the preedit shows the result of `hazkey--convert-char-type'.")
-(make-variable-buffer-local 'hazkey--char-type-converted)
 
 (defun hazkey--composing-p ()
   hazkey--preedit-in-session-flag)
@@ -732,15 +707,7 @@ so that has to go back to the end before editing the text.")
         hazkey--char-type-converted nil))
 
 (defun hazkey--preedit-make-text (text)
-  "Underline the whole preedit TEXT, mirroring `mozc-preedit-make-text'.
-
-mozc highlights whichever character the cursor sits on; hazkey.el has
-no in-preedit cursor movement (no key in `hazkey-mode-map' issues
-MoveCursor), so the cursor is always at the end of the composing text
--- exactly mozc's own \"cursor == (length text)\" case, where its own
-highlight-the-cursor-character step is a no-op (it tags an empty
-decoration string that holds no character to tag). So there is nothing
-to highlight here either: this always takes mozc's cursor-at-end path."
+  "Return TEXT as shown in the preedit, with the cursor at its end."
   (propertize text 'face 'hazkey-preedit-face))
 
 (defun hazkey--fetch-preedit-text ()
@@ -757,15 +724,8 @@ composing text as hiragana."
       live-text)))
 
 (defun hazkey--preedit-update ()
-  "Fetch the preedit text and (re)draw the preedit overlay,
-initializing a preedit session first if necessary.
-
-Unlike mozc.el (whose session stays open on an empty preedit until an
-explicit commit/cancel, since mozc_server itself decides whether a key
-was \"consumed\"), hazkey has no such server-side signal here, so an
-empty fetch ends the session outright -- matching this client's
-previous behavior of falling back to ordinary `delete-backward-char'
-once backspacing has cleared the whole composing text."
+  "Fetch the preedit text and show it, starting a session if necessary.
+If nothing is left of the composing text, end the session."
   (unless hazkey--preedit-in-session-flag
     (hazkey--preedit-init))
   (let ((text (hazkey--fetch-preedit-text)))
@@ -776,19 +736,15 @@ once backspacing has cleared the whole composing text."
       (hazkey--preedit-overlay-put-text nil)
       (setq hazkey--preedit-posn-origin (hazkey--posn-at-point hazkey--preedit-point-origin))
       (hazkey--preedit-overlay-put-text (hazkey--preedit-make-text text))
-      ;; Cursor is always at the end of the preedit (see
-      ;; `hazkey--preedit-make-text'): point always lands just past the
-      ;; overlay, mirroring mozc's own cursor-at-end branch.
+      ;; The cursor is always at the end of the preedit.
       (goto-char (1+ hazkey--preedit-point-origin)))))
 
 ;;;; Candidate window (overlay box, ported from mozc-cand-overlay-*)
 
-(defvar hazkey--cand-overlay-placeholder-regions nil
+(defvar-local hazkey--cand-overlay-placeholder-regions nil
   "Regions temporarily added for showing the candidate box.")
-(make-variable-buffer-local 'hazkey--cand-overlay-placeholder-regions)
 
-(defvar hazkey--cand-overlay-overlays nil "Overlays used for the candidate box.")
-(make-variable-buffer-local 'hazkey--cand-overlay-overlays)
+(defvar-local hazkey--cand-overlay-overlays nil "Overlays used for the candidate box.")
 
 (defsubst hazkey--cand-overlay-make-overlay (beg end)
   (let ((overlay (make-overlay beg end)))
@@ -812,36 +768,38 @@ once backspacing has cleared the whole composing text."
   (hazkey--with-buffer-modified-p-unchanged
    (hazkey--buffer-placeholder-delete-all hazkey--cand-overlay-placeholder-regions)))
 
-(defun hazkey--cand-overlay-make-contents ()
-  "Build mozc.el-style (LEFT-TEXT RIGHT-TEXT FACE) rows from hazkey's own
-`hazkey--candidates'/`hazkey--candidate-index', plus a footer row
-\"N/total\" like mozc's. hazkey has no annotation/shortcut/footer
-protobuf fields to read, unlike `mozc-cand-overlay-make-contents' --
-this is the one piece of the ported renderer rewritten rather than
-transliterated, since the input data shape genuinely differs.
+(defun hazkey--candidates-on-page (function)
+  "Call FUNCTION on each candidate on the page with the focused one.
+Its arguments are the candidate's number, counting from 1, its text, the
+reading it leaves unconverted, and whether it is the focused one. Return
+a list of the results."
+  (let* ((start (* (/ hazkey--candidate-index hazkey-candidates-per-page)
+                   hazkey-candidates-per-page))
+         (page (seq-take (nthcdr start hazkey--candidates)
+                         hazkey-candidates-per-page)))
+    (cl-loop for candidate in page
+             for i from start
+             collect (funcall function
+                              (1+ i)
+                              (plist-get candidate :text)
+                              (plist-get candidate :sub-hiragana)
+                              (= i hazkey--candidate-index)))))
 
-Unlike mozc_server (which paginates candidates server-side, a fixed
-page at a time), hazkey-server's GetCandidates returns every candidate
-in one response, so the windowing to `hazkey-candidates-per-page' at a
-time has to happen here -- otherwise the box would try to show every
-candidate at once, often wider than the window (`hazkey--cand-overlay-draw'
-would then fail outright and fall back to the degraded renderer)."
-  (let* ((total (length hazkey--candidates))
-         (page-size hazkey-candidates-per-page)
-         (page-start (* (/ hazkey--candidate-index page-size) page-size))
-         (page-end (min total (+ page-start page-size))))
-    (append
-     (cl-loop for i from page-start below page-end
-              collect (let ((c (nth i hazkey--candidates)))
-                        (list (format "%d. %s" (1+ i) (plist-get c :text))
-                              (plist-get c :sub-hiragana)
-                              (if (= i hazkey--candidate-index)
-                                  'hazkey-cand-overlay-focused-face
-                                (if (= (logand i 1) 0)
-                                    'hazkey-cand-overlay-odd-face
-                                  'hazkey-cand-overlay-even-face)))))
-     (list (list nil (format "%d/%d" (1+ hazkey--candidate-index) total)
-                 'hazkey-cand-overlay-footer-face)))))
+(defun hazkey--cand-overlay-make-contents ()
+  "Return the rows of the candidate box, as (LEFT-TEXT RIGHT-TEXT FACE).
+The last one is a footer with the position in the whole list."
+  (append
+   (hazkey--candidates-on-page
+    (lambda (number text rest focused)
+      (list (format "%d. %s" number text)
+            rest
+            (cond (focused 'hazkey-cand-overlay-focused-face)
+                  ((cl-oddp number) 'hazkey-cand-overlay-odd-face)
+                  (t 'hazkey-cand-overlay-even-face)))))
+   (list (list nil
+               (format "%d/%d" (1+ hazkey--candidate-index)
+                       (length hazkey--candidates))
+               'hazkey-cand-overlay-footer-face))))
 
 (defun hazkey--string-width (string face)
   "Return the width of STRING displayed in FACE, in pixels.
@@ -976,26 +934,18 @@ box there (below, or above, or by scrolling up), signaling
             (signal 'hazkey-draw-error "failed to show a candidate window"))))))
 
 (defun hazkey--cand-fallback-string (indent-column)
-  "Degraded, non-boxed candidate display used when `hazkey--cand-overlay-draw'
-can't find room: one candidate per line directly below point, windowed
-to `hazkey-candidates-per-page' at a time. Each line is padded with
-INDENT-COLUMN spaces so the block still lines up under the preedit
-instead of starting at column 0 of the next line."
-  (let* ((total (length hazkey--candidates))
-         (page-size hazkey-candidates-per-page)
-         (page-start (* (/ hazkey--candidate-index page-size) page-size))
-         (page-end (min total (+ page-start page-size)))
-         (indent (make-string indent-column ?\s)))
+  "Return the candidates as plain lines, for when there is no room for the box.
+Indent them by INDENT-COLUMN to line up with the preedit."
+  (let ((indent (make-string indent-column ?\s)))
     (concat "\n"
             (string-join
-             (cl-loop for i from page-start below page-end
-                      collect (let* ((c (nth i hazkey--candidates))
-                                     (label (format "%d:%s" (1+ i) (plist-get c :text))))
-                                (concat indent
-                                        (propertize label 'face
-                                                    (if (= i hazkey--candidate-index)
-                                                        'hazkey-cand-overlay-focused-face
-                                                      'hazkey-cand-overlay-odd-face)))))
+             (hazkey--candidates-on-page
+              (lambda (number text _rest focused)
+                (concat indent
+                        (propertize (format "%d:%s" number text)
+                                    'face (if focused
+                                              'hazkey-cand-overlay-focused-face
+                                            'hazkey-cand-overlay-odd-face)))))
              "\n"))))
 
 (defvar-local hazkey--cand-fallback-overlay nil
@@ -1163,6 +1113,11 @@ fall back to ordinary backward delete."
   (when candidates
     (hazkey--candidates-update)))
 
+(defun hazkey--convert ()
+  "Show the candidates for the current composing text."
+  (hazkey--set-candidates
+   (plist-get (hazkey--req-get-candidates nil) :candidates)))
+
 (defun hazkey-show-candidates ()
   "Fetch and display candidates for the current composing text, move to
 the next candidate if they are already showing, or self-insert if nothing
@@ -1171,8 +1126,7 @@ is being composed."
   (cond
    ((not (hazkey--composing-p)) (self-insert-command 1))
    (hazkey--candidates (hazkey-next-candidate))
-   (t (hazkey--set-candidates
-       (plist-get (hazkey--req-get-candidates nil) :candidates)))))
+   (t (hazkey--convert))))
 
 (defun hazkey--adjust-clause (offset)
   "Move the end of the clause being converted by OFFSET characters."
@@ -1220,25 +1174,29 @@ first clause instead."
   (interactive)
   (when (hazkey--composing-p)
     (unless hazkey--candidates
-      (hazkey--set-candidates
-       (plist-get (hazkey--req-get-candidates nil) :candidates)))
+      (hazkey--convert))
     (let* ((at-end (string-empty-p
                     (or (plist-get (car hazkey--candidates) :sub-hiragana) "")))
            (first (and at-end (hazkey--first-clause hazkey--candidates))))
       (hazkey--adjust-clause
        (if first (- (length (plist-get first :sub-hiragana))) 1)))))
 
-(defun hazkey-next-candidate ()
-  (interactive)
+(defun hazkey--move-candidate (offset)
+  "Focus the candidate OFFSET places further on, wrapping around."
   (when hazkey--candidates
-    (setq hazkey--candidate-index (mod (1+ hazkey--candidate-index) (length hazkey--candidates)))
+    (setq hazkey--candidate-index (mod (+ hazkey--candidate-index offset)
+                                       (length hazkey--candidates)))
     (hazkey--candidates-update)))
 
-(defun hazkey-previous-candidate ()
+(defun hazkey-next-candidate ()
+  "Focus the next candidate."
   (interactive)
-  (when hazkey--candidates
-    (setq hazkey--candidate-index (mod (1- hazkey--candidate-index) (length hazkey--candidates)))
-    (hazkey--candidates-update)))
+  (hazkey--move-candidate 1))
+
+(defun hazkey-previous-candidate ()
+  "Focus the previous candidate."
+  (interactive)
+  (hazkey--move-candidate -1))
 
 (defun hazkey--commit-candidate (index)
   "Commit candidate INDEX. If it covers only the beginning of the reading,
@@ -1459,8 +1417,7 @@ to `hazkey-mode' being toggled directly.")
   "Toggle hazkey native input in the current buffer.
 
 While enabled, typed romaji is forwarded to hazkey-community-server
-for conversion instead of being inserted directly; see this
-file's Commentary for what's in and out of scope for this v1 client.
+for conversion instead of being inserted directly.
 
 This is the same as turning the input method \"japanese-hazkey\" on or
 off; each keeps the other in step."
