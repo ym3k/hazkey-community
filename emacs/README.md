@@ -51,6 +51,36 @@ CMakeで`-DENABLE_EMACS=ON`オプションを指定してビルドすると、`h
 
 日本語入力がONの間は、モードラインに「葉」と表示されます。  
 
+### GUI版のEmacsを使う場合の注意
+
+GUI版のEmacsは、標準ではFcitx 5やIBus等のインプットメソッドを使用します。  
+そのままではキー入力がインプットメソッドに先に渡り、`hazkey.el`で直接入力できないため、次の設定で無効にしてください。  
+(設定すると、EmacsではFcitx 5やIBusから入力できなくなります。端末の中で動かすEmacs (`emacs -nw`) には影響しません)  
+
+**X11環境の場合**
+
+`~/.Xresources`等に次のように書きます。  
+
+```
+Emacs*useXIM: false
+```
+
+`xrdb -merge ~/.Xresources`を実行するか、ログインし直してから、Emacsを再起動すると反映されます。  
+
+**Wayland環境の場合**
+
+`init.el`に次のように書き、Emacsを再起動します。  
+
+```elisp
+(when (and (featurep 'pgtk)
+           (boundp 'pgtk-use-im-context-on-new-connection))
+  (setq pgtk-use-im-context-on-new-connection nil))
+```
+
+これは、Waylandに直接対応したEmacs (PGTK版) のための設定です。  
+Wayland環境でも、XWaylandで動くEmacs (X11版) には、X11環境の設定を使用します。  
+`M-: (featurep 'pgtk)`の結果が`t`ならPGTK版、`nil`ならX11版です。  
+
 ## キー操作
 
 次のキーは、入力中だけ働きます。入力していない時は、Emacs本来の動作になります。  
