@@ -212,6 +212,92 @@ Point is at the | in TEXT, or at its end."
         (hazkey-test--type "ai")
         (should (= (cadr sent) hazkey--context-length))))))
 
+;;;; Moving the cursor
+
+(ert-deftest hazkey-test-cursor ()
+  (hazkey-test--with-buffer "前|後"
+    (hazkey-test--type "nihongo" ["<left>"])
+    ;; Live conversion is suspended.
+    (should (equal hazkey--preedit-text "にほんご"))
+    (should (= hazkey--cursor 3))
+    (should (= (point) hazkey--preedit-point-origin))
+    (let ((shown (overlay-get hazkey--preedit-overlay 'display)))
+      (should (equal (text-property-any 0 (length shown) 'cursor t shown) 3)))
+    (hazkey-test--type ["C-a"] "a")
+    (should (equal hazkey--preedit-text "あにほんご"))
+    (should (= hazkey--cursor 1))
+    (hazkey-test--type ["DEL"] ["C-d"] ["C-f"])
+    (should (equal hazkey--preedit-text "ほんご"))
+    (should (= hazkey--cursor 1))
+    (hazkey-test--type ["RET"])
+    (should (equal (hazkey-test--text) "前ほんご後"))))
+
+(ert-deftest hazkey-test-cursor-back-at-end ()
+  (dolist (keys '(["<right>"] ["C-e"] ["<end>"]))
+    (hazkey-test--with-buffer ""
+      (hazkey-test--type "nihongo" ["<left>"] keys)
+      (should-not hazkey--cursor)
+      (should (equal hazkey--preedit-text "日本語"))
+      (should (= (point) (1+ hazkey--preedit-point-origin))))))
+
+(ert-deftest hazkey-test-convert-from-middle ()
+  (should (equal (hazkey-test--convert "nihongo" ["C-a"] ["SPC"]) "日本語"))
+  (should (equal (hazkey-test--convert "nihongo" ["C-a"] ["<f7>"]) "ニホンゴ"))
+  (should (equal (hazkey-test--convert "nihongo" ["C-a"] ["S-<left>"] ["C-g"])
+                 "\n")))
+
+(ert-deftest hazkey-test-number-separator-in-middle ()
+  (should (equal (hazkey-test--convert ["<kp-3>"] "." "en" ["C-b"] ["C-b"]
+                                       ["<kp-1>"])
+                 "3.1えn")))
+
+(ert-deftest hazkey-test-pages ()
+  (let ((hazkey-candidates-per-page 3))
+    (hazkey-test--with-buffer ""
+      (hazkey-test--type "kisha" ["SPC"])
+      (let ((last-page (* 3 (/ (1- (length hazkey--candidates)) 3))))
+        (should (> last-page 3))
+        (hazkey-test--type ["C-n"] ["<right>"])
+        (should (= hazkey--candidate-index 3))
+        (hazkey-test--type ["<prior>"])
+        (should (= hazkey--candidate-index 0))
+        (hazkey-test--type ["<left>"])
+        (should (= hazkey--candidate-index last-page))
+        (hazkey-test--type ["C-v"])
+        (should (= hazkey--candidate-index 0))))))
+
+;;;; Undoing a commit
+
+(ert-deftest hazkey-test-undo-commit ()
+  (hazkey-test--with-buffer "前|後"
+    (hazkey-test--type "nihongo" ["RET"] ["C-M-u"])
+    (should (hazkey--composing-p))
+    (should (equal hazkey--preedit-text "日本語"))
+    (hazkey-test--type ["DEL"] "go" ["RET"])
+    (should (equal (hazkey-test--text) "前日本語後"))
+    (hazkey-test--type ["C-M-u"] ["C-g"])
+    (should (equal (hazkey-test--text) "前後"))))
+
+(ert-deftest hazkey-test-undo-candidate ()
+  (hazkey-test--with-buffer ""
+    (hazkey-test--type "kisha" ["SPC"] ["C-n"] ["RET"] ["C-M-u"])
+    (should (hazkey--composing-p))
+    (hazkey-test--type ["<f6>"] ["RET"])
+    (should (equal (hazkey-test--text) "きしゃ"))))
+
+(ert-deftest hazkey-test-not-undoable ()
+  "The key must keep its usual meaning unless a commit was just made."
+  (hazkey-test--with-buffer "文"
+    (should-not (hazkey--undoable-p))
+    (hazkey-test--type "nihongo" ["RET"])
+    (should (eq (key-binding (kbd "C-M-u")) #'hazkey-undo-commit))
+    (hazkey-test--type ["<left>"])
+    (should-not (eq (key-binding (kbd "C-M-u")) #'hazkey-undo-commit))
+    (hazkey-test--type ["<right>"] ["DEL"])
+    (should-not (hazkey--undoable-p))
+    (should-error (hazkey-undo-commit) :type 'user-error)
+    (should (equal (hazkey-test--text) "文日本"))))
+
 ;;;; Turning it on and off
 
 (ert-deftest hazkey-test-input-method ()
@@ -250,7 +336,7 @@ Point is at the | in TEXT, or at its end."
 
 (ert-deftest hazkey-test-motion-while-composing ()
   (hazkey-test--with-buffer "前|後"
-    (hazkey-test--type "nihongo" ["C-a"])
+    (hazkey-test--type "nihongo" ["M-<"])
     (should-not (hazkey--composing-p))
     (should (equal (hazkey-test--text) "前日本語後"))
     (should (= (point) 1))))
@@ -258,7 +344,7 @@ Point is at the | in TEXT, or at its end."
 (ert-deftest hazkey-test-command-while-choosing ()
   "The reading left over by the candidate must not be lost."
   (hazkey-test--with-buffer ""
-    (hazkey-test--type "shinseihinnnokaihatsu" ["S-<right>"] ["C-a"])
+    (hazkey-test--type "shinseihinnnokaihatsu" ["S-<right>"] ["M-<"])
     (should-not (hazkey--composing-p))
     (should (equal (hazkey-test--text) "新製品の開発"))))
 
