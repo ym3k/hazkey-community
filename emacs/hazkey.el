@@ -15,6 +15,8 @@
 ;; single writer.  If no server is running yet, one is started; it is left
 ;; running when Emacs exits, since other frontends may be using it.
 ;;
+;; Requires Emacs 29.1 or later.
+;;
 ;; Usage:
 ;;
 ;;   (add-to-list 'load-path "/path/to/hazkey-community/emacs")
@@ -750,34 +752,23 @@ would then fail outright and fall back to the degraded renderer)."
      (list (list nil (format "%d/%d" (1+ hazkey--candidate-index) total)
                  'hazkey-cand-overlay-footer-face)))))
 
-(defun hazkey--cand-overlay-estimate-width (left-text right-text space-width face
-                                                        overlay posn-origin)
-  (if (not (or left-text right-text))
-      0
-    (hazkey--cand-overlay-put-text overlay (concat left-text right-text) face)
-    (let ((posn (hazkey--posn-at-point)))
-      (let ((row0 (hazkey--posn-row posn-origin)) (row1 (hazkey--posn-row posn))
-            (x0 (hazkey--posn-x posn-origin)) (x1 (hazkey--posn-x posn)))
-        (+ (* (- row1 row0) (hazkey--window-width)) (- x1 x0)
-           (if (and left-text right-text) space-width 0))))))
+(defun hazkey--string-width (string face)
+  "Return the width of STRING displayed in FACE, in pixels.
+Unlike mozc.el, which draws the text at point to measure it, this isn't
+thrown off by the text wrapping when point is near the window's edge."
+  (let ((string (propertize string 'face face)))
+    (if (>= emacs-major-version 31)
+        ;; Take the current buffer's face remapping (text scale) into account.
+        (string-pixel-width string (current-buffer))
+      (string-pixel-width string))))
 
-(defun hazkey--cand-overlay-estimate-max-width (contents &optional space-width)
-  (save-excursion
-    (let* ((placeholder (hazkey--buffer-insert-char))
-           (overlay (make-overlay (car placeholder) (cdr placeholder))))
-      (unwind-protect
-          (progn
-            (hazkey--cand-overlay-put-space overlay 0)
-            (let ((posn-origin (hazkey--posn-at-point))
-                  (space-width (or space-width (frame-char-width))))
-              (apply #'max
-                     (mapcar (lambda (content)
-                               (hazkey--cand-overlay-estimate-width
-                                (car content) (cadr content) space-width (caddr content)
-                                overlay posn-origin))
-                             contents))))
-        (delete-overlay overlay)
-        (hazkey--buffer-delete-region placeholder)))))
+(defun hazkey--cand-overlay-max-width (contents)
+  "Return the width in pixels needed to show all rows of CONTENTS."
+  (apply #'max
+         (mapcar (pcase-lambda (`(,left-text ,right-text ,face))
+                   (+ (hazkey--string-width (concat left-text right-text) face)
+                      (if (and left-text right-text) (frame-char-width) 0)))
+                 contents)))
 
 (defun hazkey--cand-overlay-insert-placeholder-newlines (contents-lines)
   (save-excursion
@@ -808,8 +799,12 @@ padding, and an optional wrapped-line break)."
                (hazkey--buffer-placeholder-push-char
                 hazkey--cand-overlay-placeholder-regions nil (- min-cols cols))
                (+ p1 min-cols))))
-    (if (or (/= (hazkey--posn-col posn1) 0)
-            (progn (goto-char p1) (bolp)))
+    (goto-char p1)
+    ;; At the start of a wrapped row, an overlay narrower than what was left
+    ;; of the row above would be drawn there; break the line to prevent it.
+    ;; (The column can't tell: it includes the line number, if displayed.)
+    (if (or (bolp)
+            (/= p1 (save-excursion (vertical-motion 0) (point))))
         (let ((overlay (hazkey--cand-overlay-make-overlay (+ p1 0) (+ p1 2))))
           (hazkey--cand-overlay-put-space overlay (- x1 p1x)))
       (let ((overlay (hazkey--cand-overlay-make-overlay (+ p1 0) (+ p1 1))))
@@ -827,7 +822,7 @@ padding, and an optional wrapped-line break)."
         (hazkey--cand-overlay-put-space overlay 0 face)))
     (let ((overlay (hazkey--cand-overlay-make-overlay (+ p1 3) (+ p1 4))))
       (hazkey--cand-overlay-put-space overlay 0 face)
-      (let ((width (- x2 (hazkey--posn-x (hazkey--posn-at-point (+ 4 p1))))))
+      (let ((width (- x2 (hazkey--posn-x (hazkey--posn-at-point (+ 5 p1))))))
         (hazkey--cand-overlay-put-space overlay width face)))
     (let ((overlay (hazkey--cand-overlay-make-overlay (+ p1 5) p2)))
       (hazkey--cand-overlay-put-space overlay (- p2x x2)))))
@@ -863,18 +858,24 @@ padding, and an optional wrapped-line break)."
 box there (below, or above, or by scrolling up), signaling
 `hazkey-draw-error' if there's truly no room (e.g. `truncate-lines')."
   (save-excursion
-    (goto-char hazkey--preedit-point-origin)
+    ;; Count rows from the end of the preedit: if it wraps, the rows below
+    ;; its beginning are its own.
+    (goto-char (1+ hazkey--preedit-point-origin))
     (let* ((contents-lines (length contents))
-           (contents-width (hazkey--cand-overlay-estimate-max-width contents))
+           (contents-width (hazkey--cand-overlay-max-width contents))
            (window-width (hazkey--window-width))
            (posn1 (hazkey--posn-at-point))
            (row0 (hazkey--posn-row hazkey--preedit-posn-origin))
            (row1 (hazkey--posn-row posn1))
            (x0 (hazkey--posn-x hazkey--preedit-posn-origin))
-           (x (if (< (+ x0 contents-width) window-width)
-                  x0
-                (- window-width contents-width 1))))
-      (if (or (>= contents-width window-width) truncate-lines)
+           ;; Keep clear of the right edge. If the line under the box wrapped
+           ;; right where the box ends, the start of the next row would be
+           ;; taken for the end of this one, and two rows drawn as one. Four
+           ;; columns leave room for a double-width character cut by the
+           ;; box's edge, one more after it, and a terminal's wrap mark.
+           (max-x (- window-width contents-width (* 4 (frame-char-width))))
+           (x (min x0 max-x)))
+      (if (or (< max-x 0) truncate-lines)
           (signal 'hazkey-draw-error "no space to show a candidate window")
         (or (hazkey--cand-overlay-draw-internal contents x contents-width 1)
             (and (<= contents-lines row0)
