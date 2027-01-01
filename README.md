@@ -434,6 +434,15 @@ Fcitx 5とIBusは同時に有効化して使用できます。
 
 <br>
 
+## Emacsクライアント
+
+Fcitx 5やIBusを経由せず、Emacsから直接日本語を入力するクライアント (`hazkey.el`) を利用できます。(Emacs 29.1以降)  
+ソースコードからビルドする場合は、CMakeで`-DENABLE_EMACS=ON`オプションを指定すると、一緒にインストールされます。(デフォルト：OFF)  
+
+設定方法・キー操作は、[emacs/README.md](./emacs/README.md)を参照してください。  
+
+<br>
+
 ## ニューラル変換 (Zenzai / Jinen v2 / Nagamochi) のセットアップ
 
 Zenzai / jinen-v2 / Nagamochiのモデル選択・有効化手順・Vulkanドライバの導入・GPU/iGPU要件・モデルの保存場所は、  
