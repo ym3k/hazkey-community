@@ -51,6 +51,14 @@
   :type 'integer
   :group 'hazkey)
 
+(defcustom hazkey-live-conversion t
+  "Non-nil means show the conversion result in the preedit while typing.
+When it appears (always, or from some number of characters on) follows
+the live conversion setting in Hazkey Community's settings window, and if
+that is off, it never does. Set this to nil to turn it off in Emacs only."
+  :type 'boolean
+  :group 'hazkey)
+
 (defgroup hazkey-faces nil
   "Faces for hazkey-mode."
   :group 'hazkey)
@@ -177,33 +185,42 @@ field's VALUES list matches encounter order, for repeated fields."
 (defun hazkey--pb-get-int (fields field-number)
   (car (alist-get field-number fields)))
 
+(defun hazkey--pb-get-int32 (fields field-number)
+  "Like `hazkey--pb-get-int', but signed, and 0 if the field is absent
+(proto3 doesn't send fields that have their default value)."
+  (let ((n (or (hazkey--pb-get-int fields field-number) 0)))
+    (if (>= n (ash 1 63)) (- n (ash 1 64)) n)))
+
 (defun hazkey--pb-get-string (fields field-number)
   (let ((v (car (alist-get field-number fields))))
     (when v (decode-coding-string v 'utf-8))))
 
 (defun hazkey--parse-candidates-result (bytes)
-  "Return CandidatesResult's `candidates' field as a flat list of plists.
-v1 doesn't use live_text/live_text_index/page_size, so those aren't
-surfaced here."
+  "Parse a CandidatesResult from BYTES into a plist.
+Its page_size isn't used, so that isn't surfaced here."
   (let ((fields (hazkey--pb-parse bytes)))
-    (mapcar (lambda (cb)
-              (let ((cfields (hazkey--pb-parse cb)))
-                (list :text (hazkey--pb-get-string cfields 1)
-                      :sub-hiragana (hazkey--pb-get-string cfields 2))))
-            (alist-get 1 fields))))
+    (list :candidates
+          (mapcar (lambda (cb)
+                    (let ((cfields (hazkey--pb-parse cb)))
+                      (list :text (hazkey--pb-get-string cfields 1)
+                            :sub-hiragana (hazkey--pb-get-string cfields 2))))
+                  (alist-get 1 fields))
+          :live-text (hazkey--pb-get-string fields 2)
+          :live-index (hazkey--pb-get-int32 fields 3))))
 
 (defun hazkey--parse-response (bytes)
   "Parse a ResponseEnvelope from BYTES into a plist."
   (let* ((fields (hazkey--pb-parse bytes))
-         (candidates-bytes (car (alist-get 4 fields))))
-    (list :status (hazkey--pb-get-int fields 1)
-          :error-message (hazkey--pb-get-string fields 2)
-          :text (hazkey--pb-get-string fields 3)
-          :full-commit (let ((result (car (alist-get 10 fields))))
-                         (and result
-                              (eq (hazkey--pb-get-int (hazkey--pb-parse result) 1) 1)))
-          :candidates (when candidates-bytes
-                        (hazkey--parse-candidates-result candidates-bytes)))))
+         (candidates-bytes (car (alist-get 4 fields)))
+         (commit-bytes (car (alist-get 10 fields))))
+    (append
+     (list :status (hazkey--pb-get-int fields 1)
+           :error-message (hazkey--pb-get-string fields 2)
+           :text (hazkey--pb-get-string fields 3)
+           :full-commit (and commit-bytes
+                             (eq (hazkey--pb-get-int (hazkey--pb-parse commit-bytes) 1) 1)))
+     (when candidates-bytes
+       (hazkey--parse-candidates-result candidates-bytes)))))
 
 (defconst hazkey--status-success 1)
 
@@ -219,11 +236,16 @@ surfaced here."
 (defun hazkey--build-move-cursor (offset)
   (hazkey--pb-embedded-field 5 (hazkey--pb-int32-field 1 offset)))
 
-(defun hazkey--build-commit-candidate (index text)
-  "Request CommitComposition of candidate INDEX, whose surface is TEXT.
-The kind is COMMIT_CANDIDATE (= 1)."
+(defconst hazkey--commit-candidate 1)
+(defconst hazkey--commit-live 2)
+(defconst hazkey--commit-raw 3)
+
+(defun hazkey--build-commit (kind index text)
+  "Request CommitComposition of TEXT, the surface of candidate INDEX.
+KIND is one of the `hazkey--commit-*' constants; INDEX is -1 for
+`hazkey--commit-raw', which uses no candidate."
   (hazkey--pb-embedded-field
-   18 (concat (hazkey--pb-varint-field 1 1)
+   18 (concat (hazkey--pb-varint-field 1 kind)
               (hazkey--pb-int32-field 2 index)
               (hazkey--pb-string-field 3 text))))
 
@@ -391,8 +413,8 @@ parsed ResponseEnvelope plist. Wait up to TIMEOUT (default 5) seconds."
 (defun hazkey--req-get-candidates (is-suggest)
   (hazkey--transact (hazkey--build-get-candidates is-suggest)))
 
-(defun hazkey--req-commit-candidate (index text)
-  (hazkey--transact (hazkey--build-commit-candidate index text)))
+(defun hazkey--req-commit (kind index text)
+  (hazkey--transact (hazkey--build-commit kind index text)))
 
 ;;; Display. Ported from emacs-mozc's (google/mozc, src/unix/emacs/mozc.el)
 ;;; overlay-based preedit/candidate-box renderer: it emulates a floating
@@ -550,6 +572,15 @@ Return a cons of markers spanning the inserted text."
 (defvar hazkey--candidates nil "Current candidate list (list of plists), or nil.")
 (defvar hazkey--candidate-index 0 "Index of the currently highlighted candidate.")
 
+(defvar hazkey--preedit-text nil "Text currently shown in the preedit.")
+(make-variable-buffer-local 'hazkey--preedit-text)
+
+(defvar hazkey--live-index nil
+  "Index of the candidate shown in the preedit by live conversion, or nil.
+It refers to the last candidate list the server sent, so it's only valid
+until the next one is requested.")
+(make-variable-buffer-local 'hazkey--live-index)
+
 (defun hazkey--composing-p ()
   hazkey--preedit-in-session-flag)
 
@@ -584,7 +615,9 @@ Return a cons of markers spanning the inserted text."
   (when hazkey--preedit-in-session-flag
     (goto-char hazkey--preedit-point-origin))
   (setq hazkey--preedit-point-origin nil
-        hazkey--preedit-in-session-flag nil))
+        hazkey--preedit-in-session-flag nil
+        hazkey--preedit-text nil
+        hazkey--live-index nil))
 
 (defun hazkey--preedit-make-text (text)
   "Underline the whole preedit TEXT, mirroring `mozc-preedit-make-text'.
@@ -598,8 +631,21 @@ decoration string that holds no character to tag). So there is nothing
 to highlight here either: this always takes mozc's cursor-at-end path."
   (propertize text 'face 'hazkey-preedit-face))
 
+(defun hazkey--fetch-preedit-text ()
+  "Return the text to show in the preedit, and set `hazkey--live-index'.
+This is the live conversion result if there is one, otherwise the
+composing text as hiragana."
+  (let* ((resp (and hazkey-live-conversion (hazkey--req-get-candidates t)))
+         (live-text (or (plist-get resp :live-text) ""))
+         (live-index (plist-get resp :live-index)))
+    (setq hazkey--live-index
+          (and (not (string-empty-p live-text)) (>= live-index 0) live-index))
+    (if (string-empty-p live-text)
+        (or (plist-get (hazkey--req-get-composing-string) :text) "")
+      live-text)))
+
 (defun hazkey--preedit-update ()
-  "Fetch the composing text and (re)draw the preedit overlay,
+  "Fetch the preedit text and (re)draw the preedit overlay,
 initializing a preedit session first if necessary.
 
 Unlike mozc.el (whose session stays open on an empty preedit until an
@@ -610,7 +656,8 @@ previous behavior of falling back to ordinary `delete-backward-char'
 once backspacing has cleared the whole composing text."
   (unless hazkey--preedit-in-session-flag
     (hazkey--preedit-init))
-  (let ((text (or (plist-get (hazkey--req-get-composing-string) :text) "")))
+  (let ((text (hazkey--fetch-preedit-text)))
+    (setq hazkey--preedit-text text)
     (if (string-empty-p text)
         (hazkey--preedit-clean-up)
       (hazkey--preedit-overlay-put-text nil)
@@ -908,6 +955,7 @@ self-insert if nothing is being composed."
   (interactive)
   (if (not (hazkey--composing-p))
       (self-insert-command 1)
+    (setq hazkey--live-index nil)
     (setq hazkey--candidates (plist-get (hazkey--req-get-candidates nil) :candidates))
     (setq hazkey--candidate-index 0)
     (hazkey--candidates-update)))
@@ -928,9 +976,11 @@ self-insert if nothing is being composed."
   "Commit candidate INDEX. If it covers only the beginning of the reading,
 keep composing the rest and show the candidates for it."
   (let* ((text (plist-get (nth index hazkey--candidates) :text))
-         (resp (hazkey--req-commit-candidate index text)))
+         (resp (hazkey--req-commit hazkey--commit-candidate index text)))
     (if (not (eq (plist-get resp :status) hazkey--status-success))
-        (hazkey--candidates-clear)
+        (progn
+          (hazkey--candidates-clear)
+          (hazkey--preedit-update))
       (hazkey--clean-up-changes-on-buffer)
       (insert text)
       (if (plist-get resp :full-commit)
@@ -939,8 +989,14 @@ keep composing the rest and show the candidates for it."
         (when (hazkey--composing-p)
           (hazkey-show-candidates))))))
 
-(defun hazkey--commit-raw-preedit ()
-  (let ((text (or (plist-get (hazkey--req-get-composing-string) :text) "")))
+(defun hazkey--commit-preedit ()
+  "Commit the text shown in the preedit, converted or not."
+  (let ((text hazkey--preedit-text))
+    ;; Tell the server which candidate this was so that it can learn from
+    ;; it. Whatever it answers, insert what the user saw and confirmed.
+    (if hazkey--live-index
+        (hazkey--req-commit hazkey--commit-live hazkey--live-index text)
+      (hazkey--req-commit hazkey--commit-raw -1 text))
     (hazkey--clean-up-changes-on-buffer)
     (insert text)
     (hazkey--req-new-composing-text)))
@@ -956,12 +1012,11 @@ self-insert the digit if no candidate list is showing."
 
 (defun hazkey-commit ()
   "Confirm the highlighted candidate if a candidate list is showing,
-otherwise confirm the raw composing text as-is, otherwise a plain
-newline."
+otherwise confirm the preedit as shown, otherwise a plain newline."
   (interactive)
   (cond
    (hazkey--candidates (hazkey--commit-candidate hazkey--candidate-index))
-   ((hazkey--composing-p) (hazkey--commit-raw-preedit))
+   ((hazkey--composing-p) (hazkey--commit-preedit))
    (t (newline))))
 
 (defun hazkey-cancel ()
@@ -1032,7 +1087,7 @@ does."
     (when (hazkey--composing-p)
       (hazkey-commit))
     (when (hazkey--composing-p)
-      (hazkey--commit-raw-preedit))
+      (hazkey--commit-preedit))
     (hazkey-mode -1)))
 
 (provide 'hazkey)
