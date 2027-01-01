@@ -20,7 +20,12 @@
 ;;   (add-to-list 'load-path "/path/to/hazkey-community/emacs")
 ;;   (require 'hazkey)
 ;;
-;; then toggle with M-x hazkey-mode.
+;; then toggle with M-x hazkey-mode, or bind separate on/off keys the way
+;; fcitx5-mozc users have them:
+;;
+;;   (global-set-key [hiragana] #'hazkey-on)
+;;   (global-set-key [hiragana-katakana] #'hazkey-on)
+;;   (global-set-key [muhenkan] #'hazkey-off)
 ;;
 ;; v1/MVP scope: there's no `register-input-method'/`toggle-input-method'
 ;; integration yet, no mode-line "あ" indicator beyond the lighter, and the
@@ -1006,6 +1011,29 @@ file's Commentary for what's in and out of scope for this v1 client."
   (if hazkey-mode
       (hazkey--ensure-server)
     (hazkey-cancel)))
+
+;;;###autoload
+(defun hazkey-on ()
+  "Turn on `hazkey-mode' in the current buffer, if it is off."
+  (interactive)
+  (unless hazkey-mode
+    (hazkey-mode 1)))
+
+;;;###autoload
+(defun hazkey-off ()
+  "Turn off `hazkey-mode' in the current buffer, if it is on.
+Unlike turning the mode off directly, which discards the composing text,
+this first commits it (or the highlighted candidate) as `hazkey-commit'
+does."
+  (interactive)
+  (when hazkey-mode
+    ;; Each commit may leave the rest of the reading composing, if the
+    ;; candidate covered only its beginning; commit that as it is.
+    (when (hazkey--composing-p)
+      (hazkey-commit))
+    (when (hazkey--composing-p)
+      (hazkey--commit-raw-preedit))
+    (hazkey-mode -1)))
 
 (provide 'hazkey)
 
