@@ -17,9 +17,9 @@
 ;;
 ;; Requires Emacs 29.1 or later.
 ;;
-;; Usage:
+;; Usage (if this file wasn't installed by a package, first add its
+;; directory to `load-path'):
 ;;
-;;   (add-to-list 'load-path "/path/to/hazkey-community/emacs")
 ;;   (require 'hazkey)
 ;;
 ;;   (setq default-input-method "japanese-hazkey")
@@ -1409,7 +1409,7 @@ does."
 
 ;;;###autoload
 (register-input-method
- "japanese-hazkey" "Japanese" 'hazkey-activate-input-method "波"
+ "japanese-hazkey" "Japanese" 'hazkey-activate-input-method "葉"
  "Japanese input with live conversion, using hazkey-community-server.")
 
 ;;;; Minibuffer

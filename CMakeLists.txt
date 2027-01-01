@@ -15,6 +15,7 @@ set(CMAKE_SKIP_INSTALL_ALL_DEPENDENCY TRUE)
 
 option(ENABLE_FCITX5 "Build Fcitx5 frontend" ON)
 option(ENABLE_IBUS "Build IBus frontend" OFF)
+option(ENABLE_EMACS "Install Emacs client" OFF)
 option(ENABLE_SELINUX "Build SELinux policy module" OFF)
 
 # 共有トランスポート + protobuf生成: 両フロントエンドで必須
@@ -27,6 +28,10 @@ endif()
 
 if(ENABLE_IBUS)
     add_subdirectory(ibus-hazkey)
+endif()
+
+if(ENABLE_EMACS)
+    add_subdirectory(emacs)
 endif()
 
 add_subdirectory(hazkey-settings)

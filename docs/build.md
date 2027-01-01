@@ -230,6 +230,7 @@ pkill -u $USER -f '^([^ ]*/)?hazkey-community-server( |$)'
 |:---|:---:|:---|
 | **`ENABLE_FCITX5`** | `ON` | Fcitx 5フロントエンド (`fcitx5-hazkey`) をビルド |
 | **`ENABLE_IBUS`** | `OFF` | IBusフロントエンド (`ibus-hazkey`) をビルド (`pkg-config ibus-1.0`が必要) |
+| **`ENABLE_EMACS`** | `OFF` | Emacsクライアント (`hazkey.el`) をインストール (使用にはEmacs 29.1以降が必要) |
 | **`ENABLE_SELINUX`** | `OFF` | SELinuxポリシーモジュール (hazkey_community) をビルド<br>`/usr`以外へのインストール時の拒否を避けるために使用する<br>(`checkmodule`、`semodule_package`、`semodule`、`restorecon`が必要<br><br>(詳細は、[SELinuxポリシー](../selinux/README.md)を参照) |
 | **`GGML_VULKAN`** | `ON` | ニューラル変換のVulkan (GPU) バックエンド<br>CPU専用ビルドにする場合は、`-DGGML_VULKAN=OFF`オプションを指定する |
 | **`HAZKEY_SERVER_ENABLE_ZENZAI`** | `ON` | ニューラル変換機能の有効化 |
