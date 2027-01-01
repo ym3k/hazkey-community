@@ -22,16 +22,16 @@
 ;;   (add-to-list 'load-path "/path/to/hazkey-community/emacs")
 ;;   (require 'hazkey)
 ;;
-;; then toggle with M-x hazkey-mode, or bind separate on/off keys the way
-;; fcitx5-mozc users have them:
+;;   (setq default-input-method "japanese-hazkey")
+;;
+;; then toggle with C-\, or bind separate on/off keys the way fcitx5-mozc
+;; users have them:
 ;;
 ;;   (global-set-key [hiragana] #'hazkey-on)
 ;;   (global-set-key [hiragana-katakana] #'hazkey-on)
 ;;   (global-set-key [muhenkan] #'hazkey-off)
 ;;
-;; v1/MVP scope: there's no `register-input-method'/`toggle-input-method'
-;; integration yet, no mode-line "あ" indicator beyond the lighter, and the
-;; Shift-alone direct-input toggle isn't wired up.
+;; v1/MVP scope: the Shift-alone direct-input toggle isn't wired up.
 
 ;;; Code:
 
@@ -1107,12 +1107,14 @@ keep composing the rest and show the candidates for it."
 
 (defun hazkey-select-candidate-by-digit ()
   "Pick the Nth candidate for the digit that invoked this command, or
-self-insert the digit if no candidate list is showing."
+treat the digit as ordinary input if no candidate list is showing."
   (interactive)
   (let ((digit (- last-command-event ?0)))
-    (if (and hazkey--candidates (<= 1 digit (length hazkey--candidates)))
-        (hazkey--commit-candidate (1- digit))
-      (self-insert-command 1))))
+    (cond
+     ((and hazkey--candidates (<= 1 digit (length hazkey--candidates)))
+      (hazkey--commit-candidate (1- digit)))
+     ((hazkey--composing-p) (hazkey-input-char))
+     (t (self-insert-command 1)))))
 
 (defun hazkey-commit ()
   "Confirm the highlighted candidate if a candidate list is showing,
@@ -1135,39 +1137,42 @@ otherwise confirm the preedit as shown, otherwise a plain newline."
 
 ;;; Minor mode
 
-(defun hazkey--key-when (predicate command)
-  "Return a key binding for COMMAND that is only active when PREDICATE
-returns non-nil, so that the key keeps its usual meaning otherwise."
+(defun hazkey--key-when-composing (command)
+  "Return a key binding for COMMAND that is only active while composing,
+so that the key keeps its usual meaning otherwise."
   `(menu-item "" ,command
-              :filter ,(lambda (cmd) (and (funcall predicate) cmd))))
+              :filter ,(lambda (cmd) (and (hazkey--composing-p) cmd))))
 
 (defvar hazkey-mode-map
-  (let ((map (make-sparse-keymap))
-        ;; Digits are reserved for candidate selection, not forwarded as
-        ;; romaji/symbol input (matching fcitx5-hazkey's own behavior,
-        ;; which otherwise forwards every printable, unmodified ASCII
-        ;; key -- including all punctuation, not just letters -- via
-        ;; Key::isSimple(); see hazkey_state.cpp:26-35).
-        (digits (append "0123456789" nil)))
+  (let ((map (make-sparse-keymap)))
+    ;; Every printable ASCII character is input, including punctuation, as
+    ;; in fcitx5-hazkey. Digits also choose from the candidate list.
     (cl-loop for c from ?! to ?~
-             unless (memq c digits)
-             do (define-key map (vector c) #'hazkey-input-char))
-    (dolist (d (append "123456789" nil))
-      (define-key map (vector d) #'hazkey-select-candidate-by-digit))
-    (define-key map (kbd "DEL") #'hazkey-delete-backward)
-    (define-key map (kbd "SPC") #'hazkey-show-candidates)
-    (define-key map (kbd "TAB") #'hazkey-show-candidates)
-    (define-key map (kbd "RET") #'hazkey-commit)
-    (define-key map (kbd "C-g") #'hazkey-cancel)
-    (define-key map (kbd "C-n") #'hazkey-next-candidate)
-    (define-key map (kbd "C-p") #'hazkey-previous-candidate)
-    (let ((choosing-p (lambda () hazkey--candidates)))
-      (define-key map [down] (hazkey--key-when choosing-p #'hazkey-next-candidate))
-      (define-key map [up] (hazkey--key-when choosing-p #'hazkey-previous-candidate)))
-    (define-key map [S-left] (hazkey--key-when #'hazkey--composing-p #'hazkey-shrink-clause))
-    (define-key map [S-right] (hazkey--key-when #'hazkey--composing-p #'hazkey-extend-clause))
+             do (define-key map (vector c)
+                            (if (<= ?0 c ?9)
+                                #'hazkey-select-candidate-by-digit
+                              #'hazkey-input-char)))
+    (pcase-dolist (`(,key . ,command)
+                   '(("DEL" . hazkey-delete-backward)
+                     ("SPC" . hazkey-show-candidates)
+                     ("TAB" . hazkey-show-candidates)
+                     ("RET" . hazkey-commit)
+                     ("C-g" . hazkey-cancel)
+                     ("C-n" . hazkey-next-candidate)
+                     ("C-p" . hazkey-previous-candidate)
+                     ("<down>" . hazkey-next-candidate)
+                     ("<up>" . hazkey-previous-candidate)
+                     ("S-<left>" . hazkey-shrink-clause)
+                     ("S-<right>" . hazkey-extend-clause)))
+      (define-key map (kbd key) (hazkey--key-when-composing command)))
     map)
   "Keymap active while `hazkey-mode' is enabled.")
+
+(defconst hazkey--input-method "japanese-hazkey")
+
+(defvar hazkey--switching-input-method nil
+  "Non-nil while Emacs is turning our input method on or off, as opposed
+to `hazkey-mode' being toggled directly.")
 
 ;;;###autoload
 (define-minor-mode hazkey-mode
@@ -1175,12 +1180,26 @@ returns non-nil, so that the key keeps its usual meaning otherwise."
 
 While enabled, typed romaji is forwarded to hazkey-community-server
 for conversion instead of being inserted directly; see this
-file's Commentary for what's in and out of scope for this v1 client."
-  :lighter " 波"
+file's Commentary for what's in and out of scope for this v1 client.
+
+This is the same as turning the input method \"japanese-hazkey\" on or
+off; each keeps the other in step."
+  ;; The input method's title is displayed in the mode line instead.
+  :lighter nil
   :keymap hazkey-mode-map
   (if hazkey-mode
       (hazkey--ensure-server)
-    (hazkey-cancel)))
+    (hazkey-cancel))
+  (unless hazkey--switching-input-method
+    (let ((ours (equal current-input-method hazkey--input-method)))
+      (cond
+       ((and hazkey-mode (not ours))
+        (activate-input-method hazkey--input-method))
+       ((and ours (not hazkey-mode))
+        (deactivate-input-method))))))
+
+;; Changing the major mode keeps the input method, so it has to keep this.
+(put 'hazkey-mode 'permanent-local t)
 
 ;;;###autoload
 (defun hazkey-on ()
@@ -1206,6 +1225,78 @@ does."
       (hazkey--preedit-update)
       (hazkey--commit-preedit))
     (hazkey-mode -1)))
+
+;;;###autoload
+(defun hazkey-activate-input-method (_name)
+  "Turn on `hazkey-mode' as an input method; see `register-input-method'."
+  (setq deactivate-current-input-method-function #'hazkey--deactivate-input-method)
+  (let ((hazkey--switching-input-method t))
+    (hazkey-on)))
+
+(defun hazkey--deactivate-input-method ()
+  (let ((hazkey--switching-input-method t))
+    (hazkey-off)))
+
+;;;###autoload
+(register-input-method
+ "japanese-hazkey" "Japanese" 'hazkey-activate-input-method "波"
+ "Japanese input with live conversion, using hazkey-community-server.")
+
+;;;; Minibuffer
+
+(defun hazkey--exit-minibuffer ()
+  "Turn our input method off in the minibuffer being exited.
+Emacs reuses its buffer, so it would still be on in the next one, even
+one that isn't supposed to inherit the input method, such as M-x."
+  (when hazkey-mode
+    (hazkey-mode -1)))
+
+(add-hook 'minibuffer-exit-hook #'hazkey--exit-minibuffer)
+
+;;;; Incremental search
+
+;; Isearch reads text from an input method in the minibuffer, by calling
+;; `input-method-function' with the first key typed. We have no such
+;; function, as we work through a keymap instead, so lend it one.
+
+(defun hazkey--isearch-input (key)
+  "Compose text starting with KEY in Isearch's minibuffer.
+Return when it is committed or cancelled. It is inserted directly, so
+there are no events to return to the caller."
+  (let ((input-method-function nil)
+        (last-command-event key)
+        (done (lambda ()
+                (unless (hazkey--composing-p)
+                  (exit-recursive-edit)))))
+    (call-interactively (or (key-binding (vector key)) #'self-insert-command))
+    (when (hazkey--composing-p)
+      (add-hook 'post-command-hook done t t)
+      (unwind-protect
+          (recursive-edit)
+        (remove-hook 'post-command-hook done t))))
+  nil)
+
+(defun hazkey--isearch-update ()
+  "Make Isearch use `hazkey--isearch-input' if our input method is on."
+  (when (equal current-input-method hazkey--input-method)
+    (setq isearch-input-method-function #'hazkey--isearch-input)))
+
+(defun hazkey--isearch-setup-minibuffer ()
+  (when (and (eq isearch-input-method-function #'hazkey--isearch-input)
+             ;; `isearch-mode' is only set in the buffer being searched.
+             (let ((window (minibuffer-selected-window)))
+               (and window
+                    (buffer-local-value 'isearch-mode (window-buffer window)))))
+    (setq-local input-method-function #'hazkey--isearch-input)))
+
+(defun hazkey--isearch-end ()
+  ;; Isearch leaves its input method function behind in the buffer.
+  (when (eq input-method-function #'hazkey--isearch-input)
+    (kill-local-variable 'input-method-function)))
+
+(add-hook 'isearch-update-post-hook #'hazkey--isearch-update)
+(add-hook 'minibuffer-setup-hook #'hazkey--isearch-setup-minibuffer)
+(add-hook 'isearch-mode-end-hook #'hazkey--isearch-end)
 
 (provide 'hazkey)
 
