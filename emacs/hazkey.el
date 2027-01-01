@@ -72,7 +72,7 @@ that is off, it never does. Set this to nil to turn it off in Emacs only."
   '((((class color) (background dark)) (:foreground "white" :background "brown"))
     (((class color) (background light)) (:foreground "white" :background "brown"))
     (t (:inverse-video t)))
-  "Face for the character under the cursor within the preedit."
+  "Face for the part of the preedit that the focused candidate converts."
   :group 'hazkey-faces)
 
 (defface hazkey-cand-overlay-focused-face
@@ -211,7 +211,11 @@ Its page_size isn't used, so that isn't surfaced here."
 (defun hazkey--parse-response (bytes)
   "Parse a ResponseEnvelope from BYTES into a plist."
   (let* ((fields (hazkey--pb-parse bytes))
-         (candidates-bytes (car (alist-get 4 fields)))
+         (clause-bytes (car (alist-get 7 fields)))
+         (candidates-bytes
+          (if clause-bytes
+              (car (alist-get 1 (hazkey--pb-parse clause-bytes)))
+            (car (alist-get 4 fields))))
          (commit-bytes (car (alist-get 10 fields))))
     (append
      (list :status (hazkey--pb-get-int fields 1)
@@ -248,6 +252,9 @@ KIND is one of the `hazkey--commit-*' constants; INDEX is -1 for
    18 (concat (hazkey--pb-varint-field 1 kind)
               (hazkey--pb-int32-field 2 index)
               (hazkey--pb-string-field 3 text))))
+
+(defun hazkey--build-adjust-clause-boundary (offset)
+  (hazkey--pb-embedded-field 14 (hazkey--pb-int32-field 1 offset)))
 
 (defun hazkey--build-delete-left ()
   (hazkey--pb-embedded-field 7 ""))
@@ -412,6 +419,12 @@ parsed ResponseEnvelope plist. Wait up to TIMEOUT (default 5) seconds."
 
 (defun hazkey--req-get-candidates (is-suggest)
   (hazkey--transact (hazkey--build-get-candidates is-suggest)))
+
+(defun hazkey--req-move-cursor (offset)
+  (hazkey--transact (hazkey--build-move-cursor offset)))
+
+(defun hazkey--req-adjust-clause-boundary (offset)
+  (hazkey--transact (hazkey--build-adjust-clause-boundary offset)))
 
 (defun hazkey--req-commit (kind index text)
   (hazkey--transact (hazkey--build-commit kind index text)))
@@ -581,6 +594,12 @@ It refers to the last candidate list the server sent, so it's only valid
 until the next one is requested.")
 (make-variable-buffer-local 'hazkey--live-index)
 
+(defvar hazkey--clause-adjusted nil
+  "Non-nil if the clause boundary was moved since conversion started.
+The server represents the boundary by its cursor in the composing text,
+so that has to go back to the end before editing the text.")
+(make-variable-buffer-local 'hazkey--clause-adjusted)
+
 (defun hazkey--composing-p ()
   hazkey--preedit-in-session-flag)
 
@@ -617,7 +636,8 @@ until the next one is requested.")
   (setq hazkey--preedit-point-origin nil
         hazkey--preedit-in-session-flag nil
         hazkey--preedit-text nil
-        hazkey--live-index nil))
+        hazkey--live-index nil
+        hazkey--clause-adjusted nil))
 
 (defun hazkey--preedit-make-text (text)
   "Underline the whole preedit TEXT, mirroring `mozc-preedit-make-text'.
@@ -906,12 +926,33 @@ instead of starting at column 0 of the next line."
   (hazkey--cand-overlay-clear)
   (hazkey--cand-fallback-clear))
 
+(defun hazkey--candidates-dismiss ()
+  "Go back from choosing a candidate to editing the composing text.
+The caller must redraw the preedit."
+  (hazkey--candidates-clear)
+  (when hazkey--clause-adjusted
+    (setq hazkey--clause-adjusted nil)
+    ;; The server stops at the end of the text.
+    (hazkey--req-move-cursor 1024)))
+
+(defun hazkey--preedit-show-candidate ()
+  "Show the focused candidate, followed by the reading it leaves
+unconverted, in the preedit."
+  (let* ((candidate (nth hazkey--candidate-index hazkey--candidates))
+         (text (plist-get candidate :text))
+         (rest (or (plist-get candidate :sub-hiragana) "")))
+    (setq hazkey--preedit-text (concat text rest))
+    (hazkey--preedit-overlay-put-text
+     (concat (propertize text 'face 'hazkey-preedit-selected-face)
+             (hazkey--preedit-make-text rest)))))
+
 (defun hazkey--candidates-update ()
   "(Re)draw the candidate box for `hazkey--candidates', falling back to
 `hazkey--cand-fallback-update' if there's no room to draw it (mirrors
 `mozc-cand-overlay-update' falling back to its echo-area renderer)."
   (hazkey--cand-overlay-clear)
   (hazkey--cand-fallback-clear)
+  (hazkey--preedit-show-candidate)
   (let ((contents (hazkey--cand-overlay-make-contents)))
     (condition-case nil
         (hazkey--with-buffer-modified-p-unchanged
@@ -934,7 +975,7 @@ romaji input."
   ;; Editing the composing text invalidates any candidate list already
   ;; fetched for it, so the stale box must go before the preedit refresh
   ;; or it would keep showing alongside the updated preedit.
-  (hazkey--candidates-clear)
+  (hazkey--candidates-dismiss)
   (hazkey--req-input-char (char-to-string last-command-event))
   (hazkey--preedit-update))
 
@@ -944,21 +985,49 @@ fall back to ordinary backward delete."
   (interactive)
   (if (hazkey--composing-p)
       (progn
-        (hazkey--candidates-clear)
+        (hazkey--candidates-dismiss)
         (hazkey--req-delete-left)
         (hazkey--preedit-update))
     (call-interactively #'delete-backward-char)))
 
-(defun hazkey-show-candidates ()
-  "Fetch and display candidates for the current composing text, or
-self-insert if nothing is being composed."
-  (interactive)
-  (if (not (hazkey--composing-p))
-      (self-insert-command 1)
-    (setq hazkey--live-index nil)
-    (setq hazkey--candidates (plist-get (hazkey--req-get-candidates nil) :candidates))
-    (setq hazkey--candidate-index 0)
+(defun hazkey--set-candidates (candidates)
+  "Show CANDIDATES, just received from the server, with the first focused."
+  (setq hazkey--live-index nil
+        hazkey--candidates candidates
+        hazkey--candidate-index 0)
+  (when candidates
     (hazkey--candidates-update)))
+
+(defun hazkey-show-candidates ()
+  "Fetch and display candidates for the current composing text, move to
+the next candidate if they are already showing, or self-insert if nothing
+is being composed."
+  (interactive)
+  (cond
+   ((not (hazkey--composing-p)) (self-insert-command 1))
+   (hazkey--candidates (hazkey-next-candidate))
+   (t (hazkey--set-candidates
+       (plist-get (hazkey--req-get-candidates nil) :candidates)))))
+
+(defun hazkey--adjust-clause (offset)
+  "Move the end of the clause being converted by OFFSET characters."
+  (let ((resp (hazkey--req-adjust-clause-boundary offset)))
+    (when (eq (plist-get resp :status) hazkey--status-success)
+      (setq hazkey--clause-adjusted t)
+      (hazkey--set-candidates (plist-get resp :candidates)))))
+
+(defun hazkey-shrink-clause ()
+  "Shorten the clause being converted by one character.
+Committing it then goes on to convert the rest."
+  (interactive)
+  (when (hazkey--composing-p)
+    (hazkey--adjust-clause -1)))
+
+(defun hazkey-extend-clause ()
+  "Lengthen the clause being converted by one character."
+  (interactive)
+  (when (hazkey--composing-p)
+    (hazkey--adjust-clause 1)))
 
 (defun hazkey-next-candidate ()
   (interactive)
@@ -979,7 +1048,7 @@ keep composing the rest and show the candidates for it."
          (resp (hazkey--req-commit hazkey--commit-candidate index text)))
     (if (not (eq (plist-get resp :status) hazkey--status-success))
         (progn
-          (hazkey--candidates-clear)
+          (hazkey--candidates-dismiss)
           (hazkey--preedit-update))
       (hazkey--clean-up-changes-on-buffer)
       (insert text)
@@ -1031,6 +1100,12 @@ otherwise confirm the preedit as shown, otherwise a plain newline."
 
 ;;; Minor mode
 
+(defun hazkey--key-when (predicate command)
+  "Return a key binding for COMMAND that is only active when PREDICATE
+returns non-nil, so that the key keeps its usual meaning otherwise."
+  `(menu-item "" ,command
+              :filter ,(lambda (cmd) (and (funcall predicate) cmd))))
+
 (defvar hazkey-mode-map
   (let ((map (make-sparse-keymap))
         ;; Digits are reserved for candidate selection, not forwarded as
@@ -1051,6 +1126,11 @@ otherwise confirm the preedit as shown, otherwise a plain newline."
     (define-key map (kbd "C-g") #'hazkey-cancel)
     (define-key map (kbd "C-n") #'hazkey-next-candidate)
     (define-key map (kbd "C-p") #'hazkey-previous-candidate)
+    (let ((choosing-p (lambda () hazkey--candidates)))
+      (define-key map [down] (hazkey--key-when choosing-p #'hazkey-next-candidate))
+      (define-key map [up] (hazkey--key-when choosing-p #'hazkey-previous-candidate)))
+    (define-key map [S-left] (hazkey--key-when #'hazkey--composing-p #'hazkey-shrink-clause))
+    (define-key map [S-right] (hazkey--key-when #'hazkey--composing-p #'hazkey-extend-clause))
     map)
   "Keymap active while `hazkey-mode' is enabled.")
 
@@ -1087,6 +1167,8 @@ does."
     (when (hazkey--composing-p)
       (hazkey-commit))
     (when (hazkey--composing-p)
+      (hazkey--candidates-dismiss)
+      (hazkey--preedit-update)
       (hazkey--commit-preedit))
     (hazkey-mode -1)))
 
