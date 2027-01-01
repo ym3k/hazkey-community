@@ -1024,11 +1024,45 @@ Committing it then goes on to convert the rest."
   (when (hazkey--composing-p)
     (hazkey--adjust-clause -1)))
 
+(defun hazkey--first-clause (candidates)
+  "Return the one of CANDIDATES that converts just the first clause.
+CANDIDATES must be for the whole composing text, best first. Return nil
+if none of them converts only a part of it.
+
+The server doesn't tell where the clauses are, but its candidates include
+the beginnings of the best conversion, such as 新製品の開発の, 新製品の,
+新製品 and 新. Take the shortest that ends like a clause, in hiragana or
+punctuation following something else, which is to say 新製品の. If there
+is none, as in 東京特許許可局, take the longest."
+  (let* ((best (plist-get (car candidates) :text))
+         (partial (seq-filter (lambda (c)
+                                (not (string-empty-p (or (plist-get c :sub-hiragana) ""))))
+                              candidates))
+         (beginnings (sort (seq-filter (lambda (c)
+                                         (string-prefix-p (plist-get c :text) best))
+                                       partial)
+                           (lambda (a b) (< (length (plist-get a :text))
+                                            (length (plist-get b :text)))))))
+    (or (seq-find (lambda (c)
+                    (string-match-p "[^ぁ-ん][ぁ-ん、。，．！？!?,.]+\\'" (plist-get c :text)))
+                  beginnings)
+        (car (last beginnings))
+        (car partial))))
+
 (defun hazkey-extend-clause ()
-  "Lengthen the clause being converted by one character."
+  "Lengthen the clause being converted by one character.
+If it already extends to the end of the composing text, go back to the
+first clause instead."
   (interactive)
   (when (hazkey--composing-p)
-    (hazkey--adjust-clause 1)))
+    (unless hazkey--candidates
+      (hazkey--set-candidates
+       (plist-get (hazkey--req-get-candidates nil) :candidates)))
+    (let* ((at-end (string-empty-p
+                    (or (plist-get (car hazkey--candidates) :sub-hiragana) "")))
+           (first (and at-end (hazkey--first-clause hazkey--candidates))))
+      (hazkey--adjust-clause
+       (if first (- (length (plist-get first :sub-hiragana))) 1)))))
 
 (defun hazkey-next-candidate ()
   (interactive)
