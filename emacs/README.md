@@ -43,9 +43,10 @@ CMakeで`-DENABLE_EMACS=ON`オプションを指定してビルドすると、`h
 ;; C-\ で日本語入力を切り替える
 (setq default-input-method "japanese-hazkey")
 
-;; [ひらがな]キーでON、[無変換]キーでOFFにする (任意)
+;; [ひらがな]キーか[変換]キーでON、[無変換]キーでOFFにする (任意)
 (global-set-key [hiragana] #'hazkey-on)
 (global-set-key [hiragana-katakana] #'hazkey-on)
+(global-set-key [henkan] #'hazkey-on)
 (global-set-key [muhenkan] #'hazkey-off)
 ```
 
