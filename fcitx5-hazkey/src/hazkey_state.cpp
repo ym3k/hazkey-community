@@ -252,7 +252,16 @@ void HazkeyState::keyEvent(KeyEvent& event) {
     }
 
     if (isDirectInputMode_) {
-        // Direct Input中はHazkeyが他のキーへ一切関与せず、そのままアプリケーションへ渡す
+        // JPキーボードでスペースの両隣のキーだけで切り替えられるよう、無修飾の[変換]でも日本語入力へ戻る
+        // 日本語入力中の[変換]は、従来どおり変換に使う。押し続けた時に続けて変換しないよう、解放まで消費する
+        if (!event.isRelease() && event.key().check(Key(FcitxKey_Henkan))) {
+            exitDirectInputMode();
+            setAuxDownText(std::nullopt);
+            ic_->updateUserInterface(UserInterfaceComponent::StatusArea);
+            consumeKeyUntilRelease(event);
+            return;
+        }
+        // Direct Input中はHazkeyが上記以外のキーへ一切関与せず、そのままアプリケーションへ渡す
         return event.filter();
     }
 

@@ -87,7 +87,7 @@ class HazkeyState : public InputContextProperty {
      */
     void enterDirectInputMode();
     /** @brief 日本語入力 (ひらがな) へ切り替える
-     *  @note エンジン有効化時や[ひらがな]キーで呼ぶ
+     *  @note [ひらがな]キーや、Direct Input中の[変換]キーで呼ぶ
      */
     void exitDirectInputMode();
 
